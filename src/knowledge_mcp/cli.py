@@ -19,7 +19,7 @@ from .daemon import (
     start_daemon_process,
     stop_daemon_process,
 )
-from .state import Manifest, OperationLog, index_lock
+from .state import DATABASE_NAME, Manifest, OperationLog, index_lock
 
 
 MODEL_COLLECTIONS = {
@@ -41,27 +41,28 @@ def model_settings(settings: Settings) -> dict[str, Settings]:
     }
 
 
-def _dependencies(settings: Settings):
+def _dependencies(settings: Settings, *, existing_index_only: bool = False):
     from .embeddings import LocalSentenceTransformerProvider, create_embedding_provider
     from .indexer import KnowledgeIndexer
     from .qdrant_store import KnowledgeStore
     from .retrieval import MultiModelStore
     from .reranker import LocalReranker
 
-    log = OperationLog(settings.runtime_dir)
+    log = None if existing_index_only else OperationLog(settings.runtime_dir)
     stores = {}
     indexers = {}
     for model, selected in model_settings(settings).items():
         provider = create_embedding_provider(model, settings=selected)
-        store = KnowledgeStore(selected, provider)
-        stores[model] = store
         tokenizer = provider.get_tokenizer()
         precision = getattr(provider, "effective_dtype", None)
         if isinstance(provider, LocalSentenceTransformerProvider) and precision not in {"float32", "bfloat16"}:
             raise RuntimeError("Embedding precision must be resolved before indexer construction")
+        store = KnowledgeStore(selected, provider)
+        stores[model] = store
         indexers[model] = KnowledgeIndexer(
             selected, store, tokenizer, embedding_precision=precision,
-            manifest=Manifest(settings.runtime_dir, selected.collection_name), operation_log=log,
+            manifest=Manifest(settings.runtime_dir, selected.collection_name, read_only=existing_index_only),
+            operation_log=log,
         )
     return MultiModelStore(stores, LocalReranker(settings=settings)), log, indexers
 
@@ -91,7 +92,44 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
         sub.add_argument("--force-full-hash", action="store_true", help="Read and hash every source even when file stats match")
 
+    backfill = subparsers.add_parser("backfill-embedding-text", help="Check or fill reranker input in an existing index")
+    backfill.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
+    backfill.add_argument("--apply", action="store_true", help="Write missing payload after validation")
+
     return parser
+
+
+async def _backfill_embedding_text(settings: Settings, *, apply: bool) -> bool:
+    from .indexer import EmbeddingTextBackfillError, EmbeddingTextBackfillSummary
+
+    manifest_path = settings.runtime_dir / DATABASE_NAME
+    print(f"Vault: {settings.vault_root}")
+    print(f"Manifest: {manifest_path}")
+    try:
+        if not manifest_path.is_file():
+            raise FileNotFoundError
+        store, _, indexers = _dependencies(settings, existing_index_only=True)
+    except Exception:
+        print(f"{settings.collection_name}: {asdict(EmbeddingTextBackfillSummary(blocked_sources=1))}")
+        print("Could not open the existing index or load its tokenizer.", file=sys.stderr)
+        return False
+
+    succeeded = True
+    try:
+        for model, indexer in indexers.items():
+            selected = store.stores[model]
+            try:
+                summary = await indexer.backfill_embedding_text(apply=apply)
+            except EmbeddingTextBackfillError as exc:
+                summary = exc.summary
+                print(str(exc), file=sys.stderr)
+                succeeded = False
+            print(f"{selected.settings.collection_name}: {asdict(summary)}")
+            succeeded &= summary.blocked_sources == 0
+    finally:
+        for selected in store.stores.values():
+            await selected.client.close()
+    return succeeded
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -144,6 +182,9 @@ def main(argv: list[str] | None = None) -> int:
 
             anyio.run(run_stdio_proxy, f"http://{host}:{port}/mcp", settings)
             return 0
+
+        if command == "backfill-embedding-text":
+            return 0 if asyncio.run(_backfill_embedding_text(settings, apply=args.apply)) else 1
 
         # index and rebuild
         ensure_qdrant(settings)

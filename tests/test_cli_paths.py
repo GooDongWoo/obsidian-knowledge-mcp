@@ -30,6 +30,56 @@ def test_cli_force_full_hash_reaches_indexer(tmp_path, monkeypatch):
     assert calls == [{"force_full_hash": True}]
 
 
+def test_cli_embedding_text_backfill_dry_run_and_blocked_exit(tmp_path, monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.config import Settings
+    from knowledge_mcp.indexer import EmbeddingTextBackfillSummary
+    from knowledge_mcp.state import Manifest
+
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+    Manifest(settings.runtime_dir, settings.collection_name)
+    calls = []
+
+    class Client:
+        async def close(self):
+            calls.append("close")
+
+    class Indexer:
+        async def backfill_embedding_text(self, *, apply):
+            calls.append(apply)
+            return EmbeddingTextBackfillSummary(checked_points=2, missing_points=2, blocked_sources=int(apply))
+
+    store = SimpleNamespace(settings=settings, client=Client())
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+
+    def unexpected_start(_):
+        raise AssertionError("backfill started Qdrant")
+
+    monkeypatch.setattr(cli, "ensure_qdrant", unexpected_start)
+    monkeypatch.setattr(cli, "_dependencies",
+                        lambda _, *, existing_index_only: (SimpleNamespace(stores={"test": store}), None, {"test": Indexer()}))
+
+    args = ["backfill-embedding-text", "--client", "codex"]
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert settings.collection_name in output
+    assert "'checked_points': 2" in output
+    assert "'missing_points': 2" in output
+    assert cli.main([*args, "--apply"]) == 1
+    assert "'blocked_sources': 1" in capsys.readouterr().out
+    assert calls == [False, "close", True, "close"]
+
+
+def test_cli_embedding_text_backfill_missing_manifest_is_not_created(tmp_path, monkeypatch):
+    from knowledge_mcp import cli
+    from knowledge_mcp.config import Settings
+
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+    assert cli.main(["backfill-embedding-text"]) == 1
+    assert not settings.runtime_dir.exists()
+
+
 def test_model_collections_returns_single_bge_model(tmp_path):
     from knowledge_mcp.cli import model_settings
     from knowledge_mcp.config import Settings

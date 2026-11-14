@@ -216,6 +216,23 @@ Manage the shared background daemon using the `daemon` subcommands:
 
 ---
 
+### Backfill reranker input in an existing collection
+
+Run the command with the same Vault, collection, embedding model revision and effective dtype used to build the index. Qdrant must already be running. The first command checks the selected Vault, manifest and collection and prints aggregate counts.
+
+```powershell
+.\.venv\Scripts\knowledge-mcp.exe backfill-embedding-text --client codex
+```
+
+Check that the target is correct and `blocked_sources` is zero. Pause the old MCP daemon and any direct writers to the collection before applying the backfill. Check the counts again before starting the upgraded daemon.
+
+```powershell
+.\.venv\Scripts\knowledge-mcp.exe backfill-embedding-text --client codex --apply
+.\.venv\Scripts\knowledge-mcp.exe backfill-embedding-text --client codex
+```
+
+`checked_points` is the expected point count from the manifest. `missing_points` counts points without the new field, and `updated_points` counts writes confirmed by a read-back. Exit code 0 means the check or apply completed. Exit code 1 means validation was blocked or an operation failed. If files or indexing inputs changed, complete the usual incremental sync before trying again. After an interrupted write, run the check again to confirm progress. Applying again fills the remaining eligible points. The backfill uses payload-only writes and preserves vectors, point IDs and the manifest.
+
 ## 5. MCP Client Configuration
 
 Register the server with your favorite AI coding assistants.

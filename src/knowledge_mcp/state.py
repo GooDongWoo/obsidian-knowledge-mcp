@@ -49,13 +49,17 @@ class Manifest:
     generation. This makes a failed replacement eligible for the next diff.
     """
 
-    def __init__(self, runtime_dir: Path, collection_name: str = DEFAULT_COLLECTION_NAME) -> None:
+    def __init__(
+        self, runtime_dir: Path, collection_name: str = DEFAULT_COLLECTION_NAME, *, read_only: bool = False,
+    ) -> None:
         self.runtime_dir = Path(runtime_dir)
         self.collection_name = collection_name
-        _initialize(self.runtime_dir)
+        self.read_only = read_only
+        if not read_only:
+            _initialize(self.runtime_dir)
 
     def diff(self, current_files: Mapping[str, str]) -> SyncPlan:
-        with _connection(self.runtime_dir) as connection:
+        with _connection(self.runtime_dir, read_only=self.read_only) as connection:
             indexed = {
                 row["path"]: row["content_hash"]
                 for row in connection.execute(
@@ -80,7 +84,7 @@ class Manifest:
         *, mtime_ns: int | None = None, size: int | None = None,
         metadata_signature: str | None = None, indexing_version: str | None = None,
     ) -> None:
-        with _connection(self.runtime_dir) as connection:
+        with _connection(self.runtime_dir, read_only=self.read_only) as connection:
             connection.execute(
                 """
                 INSERT INTO collection_files(collection_name, path, content_hash, generation, point_count, point_ids, completed_at,
@@ -103,7 +107,7 @@ class Manifest:
 
     def remove(self, path: str) -> None:
         """Forget a path after its Qdrant points have been deleted."""
-        with _connection(self.runtime_dir) as connection:
+        with _connection(self.runtime_dir, read_only=self.read_only) as connection:
             connection.execute(
                 "DELETE FROM collection_files WHERE collection_name = ? AND path = ?",
                 (self.collection_name, path),
@@ -111,7 +115,7 @@ class Manifest:
 
     def clear(self) -> None:
         """Forget this collection's files, including default collection legacy state."""
-        with _connection(self.runtime_dir) as connection:
+        with _connection(self.runtime_dir, read_only=self.read_only) as connection:
             connection.execute(
                 "DELETE FROM collection_files WHERE collection_name = ?", (self.collection_name,)
             )
@@ -120,7 +124,7 @@ class Manifest:
 
     def completed_files(self) -> dict[str, ManifestEntry]:
         """Return the committed input hashes and expected Qdrant generations."""
-        with _connection(self.runtime_dir) as connection:
+        with _connection(self.runtime_dir, read_only=self.read_only) as connection:
             return {
                 row["path"]: ManifestEntry(
                     row["content_hash"], row["generation"], row["point_count"],
@@ -314,8 +318,9 @@ async def finish_thread(task):
 
 
 @contextmanager
-def _connection(runtime_dir: Path) -> Iterator[sqlite3.Connection]:
-    connection = sqlite3.connect(_database_path(runtime_dir))
+def _connection(runtime_dir: Path, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+    path = _database_path(runtime_dir)
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) if read_only else sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     try:
         yield connection
