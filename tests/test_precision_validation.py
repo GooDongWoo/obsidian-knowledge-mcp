@@ -54,10 +54,73 @@ def test_preparation_records_hashes_without_importing_model_packages(tmp_path):
     assert all(len(model["revision"]) == 40 for model in identity["models"].values())
     assert identity["inference_contract"]["normalize_embeddings"] is True
     assert identity["inference_contract"]["chunking"] == {"size": 400, "overlap": 60}
+    assert identity["inference_contract"]["baseline_input_unit"] == "whole synthetic documents (no chunking in DB-free baseline)"
     before = identity["dataset_sha256"]
     changed = tmp_path / "changed.jsonl"
     changed.write_bytes(module.DEFAULT_DATASET.read_bytes() + b"\n")
     assert module.prepare_identity(changed, tmp_path)["dataset_sha256"] != before
+
+
+def test_frozen_qdrant_candidate_round_trips_embedding_text():
+    from knowledge_mcp.search import SearchResult
+
+    freeze_candidate = harness().freeze_qdrant_candidate
+    candidate = SearchResult(
+        point_id="test-point",
+        document="Quoted body",
+        embedding_text="  Frontmatter title\nHeading\nQuoted body\n",
+        source_path="notes/filename.md",
+        document_type="note",
+        file_type="markdown",
+        security_level="public",
+        created_at="2026-11-14",
+        modified_at="2026-11-14",
+        score=0.02,
+    )
+    frozen_json = json.dumps(freeze_candidate(candidate))
+    restored = SearchResult.model_validate(json.loads(frozen_json))
+
+    assert restored.embedding_text == "  Frontmatter title\nHeading\nQuoted body\n"
+    assert restored.document == "Quoted body"
+    assert restored.score == 0.02
+
+
+def test_precision_identity_rejects_different_qdrant_rerank_input(tmp_path):
+    module = harness()
+    for model in module.FROZEN_MODELS.values():
+        snapshot = tmp_path / ("models--" + model["id"].replace("/", "--")) / "snapshots" / model["revision"]
+        snapshot.mkdir(parents=True)
+    identity = module.prepare_identity(module.DEFAULT_DATASET, tmp_path)
+    old_contract = dict(identity["inference_contract"])
+    old_contract.pop("qdrant_rerank_document_input", None)
+    old_identity = dict(identity, inference_contract=old_contract)
+
+    with pytest.raises(ValueError, match="inference_contract"):
+        module.require_comparable(identity, old_identity)
+    assert identity["inference_contract"]["qdrant_rerank_document_input"] == "indexed_embedding_text_v1"
+
+
+def test_qdrant_index_completeness_requires_exact_embedding_text():
+    module = harness()
+    chunk = SimpleNamespace(
+        source_path="notes/filename.md",
+        chunk_index=0,
+        document="Quoted body",
+        embedding_text="Title\nHeading\nQuoted body",
+    )
+    payload = {
+        "metadata": {"source_path": "notes/filename.md", "chunk_index": 0},
+        "document": "Quoted body",
+        "embedding_text": "Title\nHeading\nQuoted body",
+    }
+    point = {"payload": payload}
+
+    assert module.indexed_chunk_text_matches([chunk], [point])
+    for invalid in ("Quoted body", "Title\nHeading\nQuoted body\n", ["Title"], " "):
+        payload["embedding_text"] = invalid
+        assert not module.indexed_chunk_text_matches([chunk], [point])
+    del payload["embedding_text"]
+    assert not module.indexed_chunk_text_matches([chunk], [point])
 
 
 def test_dataset_rejects_unknown_qrels_and_duplicate_ids(tmp_path):

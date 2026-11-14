@@ -38,6 +38,7 @@ class SearchRequest(BaseModel):
 class SearchResult(BaseModel):
     point_id: str
     document: str
+    embedding_text: str | None = Field(default=None, exclude=True, repr=False)
     source_path: str
     document_type: str
     file_type: str
@@ -53,6 +54,12 @@ class SearchResult(BaseModel):
     rerank_requested: bool = False
     rerank_applied: bool = False
     rerank_error: Literal["reranker_init_failed", "reranker_inference_failed", "reranker_invalid_scores"] | None = None
+
+
+def usable_embedding_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
 
 
 def search_filter(request: SearchRequest) -> models.Filter:

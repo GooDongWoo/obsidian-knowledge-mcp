@@ -7,7 +7,7 @@ import threading
 from .config import Settings
 from .embeddings import _MODEL_INFERENCE_LOCK, configure_torch_resources
 from .inference_precision import model_dtype_kwargs, require_cuda_bf16, resolve_torch_precision
-from .search import SearchResult
+from .search import SearchResult, usable_embedding_text
 from .state import run_blocking
 
 
@@ -112,8 +112,11 @@ class LocalReranker:
     def _score(self, query: str, candidates: list[SearchResult]):
         with _MODEL_INFERENCE_LOCK:
             self.warmup()
+            documents = [usable_embedding_text(getattr(candidate, "embedding_text", None)) for candidate in candidates]
+            if None in documents:
+                documents = [candidate.document for candidate in candidates]
             scores = self._model.predict(
-                [(query, candidate.document) for candidate in candidates],
+                [(query, document) for document in documents],
                 batch_size=self.batch_size,
                 convert_to_tensor=True,
             )

@@ -9,7 +9,9 @@ import pytest
 from qdrant_client import AsyncQdrantClient, models
 
 from knowledge_mcp.config import Settings
-from knowledge_mcp.documents import Chunk
+from knowledge_mcp.documents import Chunk, chunk_document, parse_source
+from knowledge_mcp.search import SearchRequest
+from test_documents import WhitespaceTokenizer
 
 
 TEST_QDRANT_URL = os.environ.get("KNOWLEDGE_TEST_QDRANT_URL", Settings.DEFAULT_QDRANT_URL)
@@ -23,10 +25,14 @@ def anyio_backend():
 class FakeEmbeddingProvider:
     """Same async contract as the official provider, without model downloads."""
 
+    def __init__(self):
+        self.embedded_documents = []
+
     def get_vector_size(self):
         return 1024
 
     async def embed_documents(self, documents):
+        self.embedded_documents.extend(documents)
         return [[1.0] + [0.0] * 1023 for _ in documents]
 
     async def embed_query(self, query):
@@ -109,6 +115,46 @@ async def test_schema_and_default_private_exclusion(store):
         "metadata.file_type": "keyword", "metadata.security_level": "keyword",
         "metadata.generation": "keyword",
     }
+
+
+@pytest.mark.anyio
+async def test_embedding_text_round_trip(store):
+    path = store.settings.vault_root / "filename.md"
+    body = " ".join(f"token{i}" for i in range(430))
+    path.write_text(f"---\ntitle: 다른 제목\n---\n# 검색 헤딩\n{body}\n", encoding="utf-8")
+    source = parse_source(path, store.settings)
+    chunks = chunk_document(source, WhitespaceTokenizer())
+    assert len(chunks) == 2
+    assert len(chunks[0].embedding_text.split()) == 400
+    assert chunks[0].embedding_text.startswith("다른 제목\n검색 헤딩\n")
+
+    point_ids = await store.replace_generation(
+        source.source_path, "g1", chunks, file_hash=sha256(path.read_bytes()).hexdigest(),
+    )
+    assert store.embedding_provider.embedded_documents == [item.embedding_text for item in chunks]
+    records = await store.client.retrieve(store.settings.collection_name, point_ids, with_payload=True)
+    candidates = await store.hybrid_candidates(SearchRequest(query="token0"))
+    assert {record.id: (record.payload.get("embedding_text"), record.payload["document"]) for record in records} == {
+        point_id: (item.embedding_text, item.document) for point_id, item in zip(point_ids, chunks)
+    }
+    assert {item.point_id: (item.embedding_text, item.document) for item in candidates} == {
+        point_id: (item.embedding_text, item.document) for point_id, item in zip(point_ids, chunks)
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored_value", [None, "", " \t\n", 23])
+async def test_invalid_embedding_text_round_trip_uses_legacy_candidate(store, stored_value):
+    name = store.settings.collection_name
+    point_ids = await store.replace_generation("old.md", "g1", [chunk("old.md")], file_hash="a" * 64)
+    if stored_value is None:
+        await store.client.delete_payload(name, ["embedding_text"], point_ids, wait=True)
+    else:
+        await store.client.set_payload(name, {"embedding_text": stored_value}, points=point_ids, wait=True)
+
+    candidate, = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파"))
+    assert candidate.embedding_text is None
+    assert candidate.document == "프로젝트 알파"
 
 
 @pytest.mark.anyio

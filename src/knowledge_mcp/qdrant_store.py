@@ -11,7 +11,7 @@ from qdrant_client import AsyncQdrantClient, models
 from .config import Settings
 from .documents import Chunk
 from .embedding_protocol import EmbeddingProvider
-from .search import SearchRequest, SearchResult, search_filter
+from .search import SearchRequest, SearchResult, search_filter, usable_embedding_text
 
 
 DENSE_SIZE = 1024
@@ -120,11 +120,12 @@ class KnowledgeStore:
             if len(dense) != DENSE_SIZE:
                 raise ValueError("embedding vector dimension mismatch")
             point_id = str(uuid5(self.vault_id, json.dumps([source_path, generation, chunk.chunk_index], ensure_ascii=False)))
-            payload = asdict(chunk)
-            payload.pop("embedding_text")
-            document = payload.pop("document")
-            payload.update(generation=generation, file_hash=file_hash)
-            points.append(models.PointStruct(id=point_id, payload={"document": document, "metadata": payload}, vector={
+            metadata = asdict(chunk)
+            embedding_text = metadata.pop("embedding_text")
+            document = metadata.pop("document")
+            metadata.update(generation=generation, file_hash=file_hash)
+            payload = {"document": document, "embedding_text": embedding_text, "metadata": metadata}
+            points.append(models.PointStruct(id=point_id, payload=payload, vector={
                 "dense": dense,
                 "bm25": models.Document(text=document, model="qdrant/bm25", options=BM25_OPTIONS),
             }))
@@ -209,10 +210,15 @@ class KnowledgeStore:
             query=models.FusionQuery(fusion=models.Fusion.RRF), query_filter=filters,
             limit=40, with_payload=True,
         )
-        return [SearchResult(
-            point_id=str(point.id), document=(point.payload or {})["document"],
-            score=point.score, **(point.payload or {})["metadata"],
-        ) for point in response.points]
+        candidates = []
+        for point in response.points:
+            payload = point.payload or {}
+            candidates.append(SearchResult(
+                point_id=str(point.id), document=payload["document"],
+                embedding_text=usable_embedding_text(payload.get("embedding_text")),
+                score=point.score, **payload["metadata"],
+            ))
+        return candidates
 
     async def hybrid_search(self, request: SearchRequest) -> list[SearchResult]:
         results = []
