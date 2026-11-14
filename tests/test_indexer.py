@@ -35,7 +35,7 @@ async def indexer(tmp_path):
     project.mkdir()
     (root / "sample.md").write_text("# Sample\nOriginal source body", encoding="utf-8")
     settings = Settings(root, tmp_path / "runtime", Settings.DEFAULT_QDRANT_URL,
-                        "knowledge_indexer_test_" + uuid4().hex, Settings.DEFAULT_DENSE_MODEL, "test",
+                        "ki_" + uuid4().hex, Settings.DEFAULT_DENSE_MODEL, "test",
                         project_root=project)
     store = await make_store(settings)
     instance = KnowledgeIndexer(settings, store, WordTokenizer())
@@ -50,6 +50,240 @@ async def indexer(tmp_path):
 async def points(indexer):
     records, _ = await indexer.store.client.scroll(indexer.settings.collection_name, limit=100)
     return records
+
+
+async def legacy_point_records(indexer):
+    """Read complete test points after dropping only the new payload key."""
+    client = indexer.store.client
+    collection = indexer.settings.collection_name
+    records, offset = await client.scroll(collection, limit=256, with_vectors=True)
+    assert offset is None
+    await client.delete_payload(collection, keys=["embedding_text"], points=[p.id for p in records])
+    records, offset = await client.scroll(collection, limit=256, with_vectors=True)
+    assert offset is None
+    assert all("embedding_text" not in point.payload for point in records)
+    return records
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_preserves_index(indexer, monkeypatch):
+    vault = indexer.settings.vault_root
+    (vault / "sample.md").write_text(
+        "---\ntitle: Frontmatter title\n---\n# Section\nOriginal source body", encoding="utf-8",
+    )
+    (vault / "empty.md").write_text("", encoding="utf-8")
+    assert (await indexer.sync()).added == 2
+    before = await legacy_point_records(indexer)
+    manifest = indexer.manifest.completed_files()
+    state = indexer.manifest.database_text_for_test()
+    client = indexer.store.client
+    collection = indexer.settings.collection_name
+
+    async def unexpected_write(*args, **kwargs):
+        pytest.fail("backfill attempted to recreate the index or regenerate embeddings")
+
+    monkeypatch.setattr(indexer.store, "ensure_schema", unexpected_write)
+    monkeypatch.setattr(indexer.store.embedding_provider, "embed_documents", unexpected_write)
+    monkeypatch.setattr(client, "upsert", unexpected_write)
+
+    dry_run = await indexer.backfill_embedding_text()
+    assert (dry_run.checked_points, dry_run.missing_points, dry_run.updated_points, dry_run.blocked_sources) == (1, 1, 0, 0)
+    assert (await client.scroll(collection, limit=256, with_vectors=True))[0] == before
+
+    applied = await indexer.backfill_embedding_text(apply=True)
+    assert (applied.checked_points, applied.missing_points, applied.updated_points, applied.blocked_sources) == (1, 0, 1, 0)
+    after, _ = await client.scroll(collection, limit=256, with_vectors=True)
+    assert after[0].payload.pop("embedding_text") == "Frontmatter title\nSection\nOriginal source body"
+    assert after == before
+    assert indexer.manifest.completed_files() == manifest
+    assert indexer.manifest.database_text_for_test() == state
+
+    repeated = await indexer.backfill_embedding_text(apply=True)
+    assert (repeated.checked_points, repeated.missing_points, repeated.updated_points, repeated.blocked_sources) == (1, 0, 0, 0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mismatch", ["changed_file", "sidecar", "point_id", "wrong_heading", "existing_value",
+                                      "missing_file", "added_file", "orphan", "vault", "model", "existing_array"])
+async def test_embedding_text_backfill_blocks_stale_generation(indexer, mismatch):
+    from qdrant_client import models
+
+    vault = indexer.settings.vault_root
+    (vault / "a-valid.md").write_text("Another source body", encoding="utf-8")
+    assert (await indexer.sync()).added == 2
+    before = await legacy_point_records(indexer)
+    client = indexer.store.client
+    collection = indexer.settings.collection_name
+    source = vault / "sample.md"
+    sample = next(point for point in before if point.payload["metadata"]["source_path"] == "sample.md")
+
+    if mismatch == "changed_file":
+        source.write_text("# Sample\nChanged source body", encoding="utf-8")
+    elif mismatch == "sidecar":
+        source.with_name("sample.md.meta.yaml").write_text("title: New metadata\n", encoding="utf-8")
+    elif mismatch == "point_id":
+        await client.upsert(collection, [models.PointStruct(
+            id=str(uuid4()), payload=sample.payload, vector=sample.vector,
+        )], wait=True)
+        await client.delete(collection, models.PointIdsList(points=[sample.id]), wait=True)
+    elif mismatch == "wrong_heading":
+        await client.set_payload(collection, {"metadata": {
+            **sample.payload["metadata"], "heading_path": ["Altered heading"],
+        }}, points=[sample.id], wait=True)
+    elif mismatch == "existing_value":
+        await client.set_payload(collection, {"embedding_text": "Different text"}, points=[sample.id], wait=True)
+    elif mismatch == "existing_array":
+        await client.set_payload(collection, {"embedding_text": []}, points=[sample.id], wait=True)
+    elif mismatch == "missing_file":
+        source.unlink()
+    elif mismatch == "added_file":
+        (vault / "new.md").write_text("Unindexed source", encoding="utf-8")
+    elif mismatch == "orphan":
+        await client.upsert(collection, [models.PointStruct(
+            id=str(uuid4()), payload={"metadata": {}}, vector=sample.vector,
+        )], wait=True)
+    else:
+        key = "vault_id" if mismatch == "vault" else "dense_model"
+        await client.update_collection(collection, metadata={key: "foreign-identity"})
+
+    expected, _ = await client.scroll(collection, limit=256, with_vectors=True)
+    summary = await indexer.backfill_embedding_text(apply=True)
+    assert summary.blocked_sources > 0
+    assert summary.updated_points == 0
+    assert (await client.scroll(collection, limit=256, with_vectors=True))[0] == expected
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_does_not_create_collection(indexer):
+    client = indexer.store.client
+    collection = indexer.settings.collection_name
+    assert not await client.collection_exists(collection)
+    summary = await indexer.backfill_embedding_text()
+    assert summary.blocked_sources > 0
+    assert not await client.collection_exists(collection)
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_resumes_after_interruption(indexer, monkeypatch):
+    import asyncio
+
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text(
+        "\n".join(f"# Section {i}\nChunk body {i}" for i in range(65)), encoding="utf-8",
+    )
+    assert (await indexer.sync()).added == 1
+    assert len(await legacy_point_records(indexer)) == 65
+    client = indexer.store.client
+    batch_update = client.batch_update_points
+
+    async def fail_after_first_batch(collection_name, update_operations, *, wait):
+        assert len(update_operations) == 64
+        await batch_update(collection_name, update_operations, wait=wait)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(client, "batch_update_points", fail_after_first_batch)
+    with pytest.raises(asyncio.CancelledError):
+        await indexer.backfill_embedding_text(apply=True)
+
+    monkeypatch.setattr(client, "batch_update_points", batch_update)
+    pending = await indexer.backfill_embedding_text()
+    assert (pending.checked_points, pending.missing_points, pending.updated_points, pending.blocked_sources) == (65, 1, 0, 0)
+    recovered = await indexer.backfill_embedding_text(apply=True)
+    assert (recovered.checked_points, recovered.missing_points, recovered.updated_points, recovered.blocked_sources) == (65, 0, 1, 0)
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_blocks_file_changed_between_batches(indexer, monkeypatch):
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text("\n".join(f"# Section {i}\nChunk body {i}" for i in range(65)), encoding="utf-8")
+    assert (await indexer.sync()).added == 1
+    assert len(await legacy_point_records(indexer)) == 65
+    client = indexer.store.client
+    batch_update = client.batch_update_points
+
+    async def change_source_after_batch(*args, **kwargs):
+        result = await batch_update(*args, **kwargs)
+        source.write_text("# Changed\nThis edit occurred during apply", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(client, "batch_update_points", change_source_after_batch)
+    summary = await indexer.backfill_embedding_text(apply=True)
+    assert (summary.checked_points, summary.missing_points, summary.updated_points, summary.blocked_sources) == (65, 1, 64, 1)
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_blocks_sidecar_rewritten_during_parse(indexer, monkeypatch):
+    import os
+
+    source = indexer.settings.vault_root / "example.txt"
+    source.write_text("Example body", encoding="utf-8")
+    sidecar = source.with_name("example.txt.meta.yaml")
+    sidecar.write_text("title: Original\n", encoding="utf-8")
+    assert (await indexer.sync()).added == 2
+    before = await legacy_point_records(indexer)
+    parser = indexer.parser
+
+    def parse_with_transient_title(path, settings):
+        if path != source:
+            return parser(path, settings)
+        old_stat = sidecar.stat()
+        sidecar.write_text("title: Replaced\n", encoding="utf-8")
+        document = parser(path, settings)
+        sidecar.write_text("title: Original\n", encoding="utf-8")
+        os.utime(sidecar, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000_000))
+        return document
+
+    monkeypatch.setattr(indexer, "parser", parse_with_transient_title)
+    result = await indexer.backfill_embedding_text(apply=True)
+    assert (result.missing_points, result.updated_points, result.blocked_sources) == (2, 0, 1)
+    records, _ = await indexer.store.client.scroll(indexer.settings.collection_name, limit=256, with_vectors=True)
+    assert records == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("replacement", ["foreign input", None, ""])
+async def test_embedding_text_backfill_keeps_concurrent_payload_value(indexer, monkeypatch, replacement):
+    from qdrant_client import models
+    from knowledge_mcp.indexer import EmbeddingTextBackfillError
+
+    assert (await indexer.sync()).added == 1
+    point, = await legacy_point_records(indexer)
+    client = indexer.store.client
+    batch_update = client.batch_update_points
+
+    async def add_competing_value(collection_name, update_operations, *, wait):
+        await client.upsert(collection_name, [models.PointStruct(
+            id=point.id, payload={**point.payload, "embedding_text": replacement}, vector=point.vector,
+        )], wait=True)
+        return await batch_update(collection_name, update_operations, wait=wait)
+
+    monkeypatch.setattr(client, "batch_update_points", add_competing_value)
+    with pytest.raises(EmbeddingTextBackfillError):
+        await indexer.backfill_embedding_text(apply=True)
+    current, = await points(indexer)
+    assert current.payload["embedding_text"] == replacement
+
+
+@pytest.mark.anyio
+async def test_embedding_text_backfill_failed_status_reports_verified_progress(indexer, monkeypatch):
+    from qdrant_client import models
+    from knowledge_mcp.indexer import EmbeddingTextBackfillError
+
+    assert (await indexer.sync()).added == 1
+    await legacy_point_records(indexer)
+    client = indexer.store.client
+    batch_update = client.batch_update_points
+
+    async def acknowledge_without_confirming(*args, **kwargs):
+        result = await batch_update(*args, **kwargs)
+        assert len(result) == 1
+        return [models.UpdateResult(status=models.UpdateStatus.ACKNOWLEDGED)]
+
+    monkeypatch.setattr(client, "batch_update_points", acknowledge_without_confirming)
+    with pytest.raises(EmbeddingTextBackfillError) as failure:
+        await indexer.backfill_embedding_text(apply=True)
+    summary = failure.value.summary
+    assert (summary.checked_points, summary.missing_points, summary.updated_points, summary.blocked_sources) == (1, 0, 1, 0)
 
 
 @pytest.mark.anyio
