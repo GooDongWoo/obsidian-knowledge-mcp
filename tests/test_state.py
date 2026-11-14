@@ -157,7 +157,8 @@ def test_query_log_discards_filters_client_and_result_details(tmp_path):
         assert sensitive not in stored
 
 
-def test_query_migration_backs_up_once_scrubs_pages_and_preserves_index_state(tmp_path):
+def test_query_migration_backs_up_once_scrubs_pages_and_preserves_index_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "_now", lambda: "2026-10-02T00:00:00+00:00")
     with sqlite3.connect(tmp_path / "state.sqlite3") as connection:
         connection.execute("CREATE TABLE queries (id INTEGER PRIMARY KEY, queried_at TEXT NOT NULL, query TEXT NOT NULL)")
         connection.execute("INSERT INTO queries(queried_at, query) VALUES ('2026-09-30T00:00:00+00:00', 'old query')")
@@ -217,6 +218,7 @@ def test_query_retention_keeps_exact_30_day_boundary_during_operation(tmp_path, 
 
 
 def test_query_row_cap_reclaims_database_pages_and_preserves_latest_index(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "_now", lambda: "2026-10-02T00:00:00+00:00")
     monkeypatch.setenv("KNOWLEDGE_QUERY_MAX_ROWS", "3")
     log = OperationLog(tmp_path)
     log.record_index(generation="keep", added=1, changed=0, deleted=0)
