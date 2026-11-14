@@ -16,7 +16,7 @@ class FakeStore:
             document_type="other", file_type="md", security_level="public",
             created_at="2025-01-01T00:00:00+09:00",
             modified_at="2025-01-02T00:00:00+09:00", score=0.9,
-            start_line=3, end_line=5,
+            start_line=3, end_line=5, embedding_text="internal title\n본문",
         )]
 
 
@@ -34,10 +34,14 @@ async def test_find_tool_returns_source_location_and_logs_only_metrics(settings)
     result = await application.find(query="알파")
     assert result[0]["source_path"] == "note.md"
     assert result[0]["start_line"] == 3
+    assert result[0]["document"] == "본문"
+    assert "embedding_text" not in result[0]
     db_text = application.operation_log.database_text_for_test()
     assert "알파" not in db_text
     assert "codex" not in db_text
     assert "note.md" not in db_text
+    assert "internal title" not in db_text
+    assert "본문" not in db_text
     with sqlite3.connect(settings.runtime_dir / "state.sqlite3") as connection:
         assert connection.execute("SELECT result_count, rerank_requested, rerank_applied FROM queries").fetchall() == [(1, 1, 0)]
 

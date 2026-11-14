@@ -171,6 +171,24 @@ def canonical_points(points):
     return sorted(rows, key=lambda row: (row["metadata"]["source_path"], row["metadata"]["chunk_index"], row["body_sha256"]))
 
 
+def indexed_chunk_text_matches(chunks, points):
+    from knowledge_mcp.search import usable_embedding_text
+
+    if len(chunks) != len(points):
+        return False
+    expected = {
+        (chunk.source_path, chunk.chunk_index): (chunk.document, chunk.embedding_text)
+        for chunk in chunks
+    }
+    actual = {}
+    for point in points:
+        payload = point["payload"]
+        metadata = payload["metadata"]
+        key = (metadata["source_path"], metadata["chunk_index"])
+        actual[key] = (payload["document"], usable_embedding_text(payload.get("embedding_text")))
+    return len(actual) == len(points) and actual == expected
+
+
 def score_diagnostics(first, second):
     import numpy as np
     errors = []
@@ -326,6 +344,10 @@ def score_candidates(reranker, query, candidates):
     return asyncio.run(reranker.rerank(query, candidates))
 
 
+def freeze_qdrant_candidate(candidate):
+    return dict(candidate.model_dump(mode="json"), embedding_text=candidate.embedding_text)
+
+
 def production_worker(args):
     import asyncio
     import numpy as np
@@ -426,6 +448,9 @@ async def qdrant_worker(args):
     from knowledge_mcp.retrieval import MultiModelStore
     from knowledge_mcp.search import SearchRequest, SearchResult
     ownership = verify_owned_qdrant(args.qdrant_url, args.ownership)
+    reference = json.loads(args.reference.read_text(encoding="utf-8")) if args.reference else None
+    if reference is not None:
+        require_comparable(prepare_identity(args.dataset, args.cache_dir), reference["identity"])
     documents, queries = load_dataset(args.dataset)
     vault = args.run_root / "vault"
     materialize_vault(vault, documents)
@@ -440,7 +465,6 @@ async def qdrant_worker(args):
         store = KnowledgeStore(settings, provider)
     try:
         if args.smoke:
-            reference = json.loads(args.reference.read_text(encoding="utf-8"))
             if collection != reference["collection"] or not await store.client.collection_exists(collection):
                 raise ValueError("CPU read requires the measured full BF16 collection")
             multi = MultiModelStore({settings.dense_model: store}, reranker)
@@ -473,12 +497,9 @@ async def qdrant_worker(args):
             if offset is None:
                 break
         points.sort(key=lambda p: (p["payload"]["metadata"]["source_path"], p["payload"]["metadata"]["chunk_index"]))
-        expected = sorted((chunk.source_path, chunk.chunk_index, sha256(chunk.document.encode()).hexdigest()) for chunk in expected_chunks)
-        actual = sorted((p["payload"]["metadata"]["source_path"], p["payload"]["metadata"]["chunk_index"],
-                         sha256(p["payload"]["document"].encode()).hexdigest()) for p in points)
         complete = (summary.failed == summary.skipped == 0 and summary.added == len(documents)
-                    and len(manifest) == len(documents) and len(points) == len(expected_chunks)
-                    and expected == actual and unchanged.unchanged == len(documents) and unchanged.failed == 0
+                    and len(manifest) == len(documents) and indexed_chunk_text_matches(expected_chunks, points)
+                    and unchanged.unchanged == len(documents) and unchanged.failed == 0
                     and all(len(entry.point_ids) == entry.point_count for entry in manifest.values())
                     and sum(entry.point_count for entry in manifest.values()) == len(points))
         multi = MultiModelStore({settings.dense_model: store}, reranker)
@@ -487,14 +508,13 @@ async def qdrant_worker(args):
         violations = fallback = 0
         for query, request in zip(queries, requests):
             candidate = await store.hybrid_candidates(request)
-            candidates.append([r.model_dump(mode="json") for r in candidate])
+            candidates.append([freeze_qdrant_candidate(r) for r in candidate])
             rrf = await multi.hybrid_search(request.model_copy(update={"rerank": False, "limit": 20}))
             ranked = await multi.hybrid_search(request)
             rows.append([r.model_dump(mode="json") for r in ranked])
             rrf_rows.append([r.model_dump(mode="json") for r in rrf])
             violations += filter_violations(query, [r.model_dump() for r in candidate + ranked + rrf])
             fallback += sum(not r.rerank_applied or r.rerank_error is not None for r in ranked)
-        reference = json.loads(args.reference.read_text(encoding="utf-8")) if args.reference else None
         shared_candidates = reference["candidates"] if reference else candidates
         same_candidate_rows = []
         for query, frozen in zip(queries, shared_candidates):
@@ -601,6 +621,7 @@ def prepare_identity(dataset, cache_dir):
         "inference_contract": {"batch_size": 8, "cpu_threads": 4, "normalize_embeddings": True,
                                "chunking": {"size": 400, "overlap": 60},
                                "baseline_input_unit": "whole synthetic documents (no chunking in DB-free baseline)",
+                               "qdrant_rerank_document_input": "indexed_embedding_text_v1",
                                "prompt_pooling_truncation": "unchanged model defaults from pinned revision",
                                "cuda_memory_fraction": None},
     }

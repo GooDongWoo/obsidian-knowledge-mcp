@@ -134,12 +134,12 @@ async def test_reranker_conversion_failure_is_invalid_scores(monkeypatch):
         await reranker.rerank("q", [result("a", "one", .9)])
 
 
-def result(point_id, source, score):
+def result(point_id, source, score, **fields):
     return SearchResult(
         point_id=point_id, document=point_id, source_path=source,
         document_type="other", file_type="md", security_level="public",
         created_at="2025-01-01T00:00:00+09:00", modified_at="2025-01-01T00:00:00+09:00",
-        score=score,
+        score=score, **fields,
     )
 
 
@@ -189,6 +189,37 @@ def test_request_rejects_unknown_model():
 def test_search_result_score_must_be_finite():
     with pytest.raises(ValueError):
         result("bad", "one", float("inf"))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("texts", "expected"), [
+    (("제목 A\n헤딩\na", "제목 B\nb"), [("q", "제목 A\n헤딩\na"), ("q", "제목 B\nb")]),
+    (("제목 A\n헤딩\na", None), [("q", "a"), ("q", "b")]),
+    ((None, None), [("q", "a"), ("q", "b")]),
+    (("제목 A\n헤딩\na", " \t\n"), [("q", "a"), ("q", "b")]),
+])
+async def test_reranker_document_format(monkeypatch, texts, expected):
+    from knowledge_mcp.reranker import LocalReranker
+
+    calls = []
+
+    class CrossEncoder:
+        def __init__(self, name, *, device, model_kwargs):
+            pass
+
+        def predict(self, pairs, *, batch_size, convert_to_tensor):
+            calls.append(pairs)
+            return torch.tensor([0.2, 0.8])
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
+    candidates = [
+        result("a", "one", 0.9, embedding_text=texts[0]),
+        result("b", "two", 0.1, embedding_text=texts[1]),
+    ]
+    ranked = await LocalReranker().rerank("q", candidates)
+
+    assert calls == [expected]
+    assert [item.document for item in ranked] == ["b", "a"]
 
 
 @pytest.mark.anyio
