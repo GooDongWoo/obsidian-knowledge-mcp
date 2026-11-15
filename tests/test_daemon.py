@@ -85,19 +85,20 @@ def test_is_daemon_running_success():
         def __exit__(self, *args):
             pass
 
-    with patch("urllib.request.urlopen", return_value=DummyResponse()):
-        assert is_daemon_running(port=8765) is True
+    with patch("urllib.request.urlopen", return_value=DummyResponse()) as mock_open:
+        assert is_daemon_running() is True
+        assert mock_open.call_args.args[0] == "http://127.0.0.1:28765/health"
 
 
 def test_is_daemon_running_failure():
     with patch("urllib.request.urlopen", side_effect=OSError("Connection refused")):
-        assert is_daemon_running(port=8765) is False
+        assert is_daemon_running(port=28765) is False
 
 
 def test_start_daemon_process_already_running(settings):
     with patch("knowledge_mcp.daemon.is_daemon_running", return_value=True), \
          patch("knowledge_mcp.daemon.get_daemon_pid", return_value=42):
-        pid = start_daemon_process(settings, port=8765)
+        pid = start_daemon_process(settings, port=28765)
         assert pid == 42
 
 
@@ -108,12 +109,12 @@ def test_start_daemon_process_launches(settings):
 
     running_states = [False, False, True]
 
-    def fake_is_running(port=8765, host="127.0.0.1"):
+    def fake_is_running(port=28765, host="127.0.0.1"):
         return running_states.pop(0) if running_states else True
 
     with patch("knowledge_mcp.daemon.is_daemon_running", side_effect=fake_is_running), \
          patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
-        pid = start_daemon_process(settings, port=8765, timeout=5.0)
+        pid = start_daemon_process(settings, port=28765, timeout=5.0)
         assert pid == 9999
         assert mock_popen.called
         assert mock_popen.call_args.kwargs["stdout"] == __import__("subprocess").DEVNULL
@@ -131,7 +132,7 @@ def test_start_daemon_process_win32_headless(settings):
          patch("sys.platform", "win32"), \
          patch("pathlib.Path.is_file", return_value=True), \
          patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
-        start_daemon_process(settings, port=8765, timeout=5.0)
+        start_daemon_process(settings, port=28765, timeout=5.0)
         assert mock_popen.called
         kwargs = mock_popen.call_args.kwargs
         assert kwargs["creationflags"] == (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
@@ -150,7 +151,7 @@ def test_start_daemon_process_posix_session(settings):
     with patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
          patch("sys.platform", "linux"), \
          patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
-        pid = start_daemon_process(settings, port=8765, timeout=5.0)
+        pid = start_daemon_process(settings, port=28765, timeout=5.0)
         assert pid == 9999
         assert mock_popen.called
         kwargs = mock_popen.call_args.kwargs
@@ -165,13 +166,13 @@ def test_stop_daemon_process(settings):
 
     running_states = [True, False]
 
-    def fake_is_running(port=8765, host="127.0.0.1"):
+    def fake_is_running(port=28765, host="127.0.0.1"):
         return running_states.pop(0) if running_states else False
 
     with patch("knowledge_mcp.daemon.is_daemon_running", side_effect=fake_is_running), \
          patch("subprocess.run") as mock_run, \
          patch("os.kill") as mock_kill:
-        stopped = stop_daemon_process(settings, port=8765, timeout=2.0)
+        stopped = stop_daemon_process(settings, port=28765, timeout=2.0)
         assert stopped is True
         assert not (settings.runtime_dir / "daemon.pid").exists()
         if sys.platform == "win32":
@@ -189,7 +190,7 @@ def test_stop_daemon_process_posix(settings):
          patch("sys.platform", "linux"), \
          patch("subprocess.run") as mock_run, \
          patch("os.kill") as mock_kill:
-        stopped = stop_daemon_process(settings, port=8765, timeout=2.0)
+        stopped = stop_daemon_process(settings, port=28765, timeout=2.0)
         assert stopped is True
         assert not (settings.runtime_dir / "daemon.pid").exists()
         assert not mock_run.called
@@ -250,7 +251,7 @@ def test_run_daemon_registers_tools_and_runs_streamable_http(settings):
          patch("knowledge_mcp.cli._dependencies", return_value=(FakeStore(), MagicMock(), {"m": FakeIndexer()})), \
          patch("knowledge_mcp.daemon.create_application") as mock_create_app:
         mock_create_app.return_value = MagicMock(mcp=mcp_mock)
-        run_daemon(settings, host="127.0.0.1", port=8765)
+        run_daemon(settings)
 
         assert "knowledge-index-sync" in tools
         assert mcp_mock.run.called
@@ -259,7 +260,7 @@ def test_run_daemon_registers_tools_and_runs_streamable_http(settings):
         assert kwargs["path"] == "/mcp"
         assert kwargs["host_origin_protection"] is True
         assert "127.0.0.1" in kwargs["allowed_hosts"]
-        assert kwargs["port"] == 8765
+        assert kwargs["port"] == 28765
 
 
 def test_daemon_logging_rotates_during_one_process_without_sensitive_text(tmp_path, monkeypatch):

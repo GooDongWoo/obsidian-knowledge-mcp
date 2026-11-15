@@ -23,6 +23,8 @@ from fastmcp.tools import ToolResult
 from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR
 
+from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_RESTART_MESSAGE = (
@@ -63,7 +65,7 @@ class _ObservedHttpTransport(StreamableHttpTransport):
             raise
 
 
-def is_daemon_running(port: int = 8765, host: str = "127.0.0.1") -> bool:
+def is_daemon_running(port: int = DEFAULT_DAEMON_PORT, host: str = DEFAULT_DAEMON_HOST) -> bool:
     """Check readiness without protocol sessions, ping, or event streams."""
     try:
         with socket.create_connection((host, port), timeout=0.05):
@@ -74,8 +76,8 @@ def is_daemon_running(port: int = 8765, host: str = "127.0.0.1") -> bool:
         return False
 
 
-def start_daemon_process(settings: Any = None, port: int = 8765,
-                         host: str = "127.0.0.1", timeout: float | None = None) -> int:
+def start_daemon_process(settings: Any = None, port: int = DEFAULT_DAEMON_PORT,
+                         host: str = DEFAULT_DAEMON_HOST, timeout: float | None = None) -> int:
     from .daemon import start_daemon_process as start
 
     return start(settings=settings, port=port, host=host, timeout=timeout)
@@ -172,7 +174,7 @@ class _DaemonGuard(Middleware):
             raise
 
 
-def create_stdio_proxy(daemon_url: str = "http://127.0.0.1:8765/mcp",
+def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
                        settings: Any = None, timeout: float | None = None):
     parsed = urllib.parse.urlparse(daemon_url)
     if timeout is None:
@@ -185,7 +187,7 @@ def create_stdio_proxy(daemon_url: str = "http://127.0.0.1:8765/mcp",
     elif not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Proxy timeout must be finite and positive")
 
-    guard = _DaemonGuard(parsed.hostname or "127.0.0.1", parsed.port or 8765, settings, timeout)
+    guard = _DaemonGuard(parsed.hostname or DEFAULT_DAEMON_HOST, parsed.port or DEFAULT_DAEMON_PORT, settings, timeout)
 
     @asynccontextmanager
     async def lifespan(server):
@@ -233,7 +235,7 @@ def create_stdio_proxy(daemon_url: str = "http://127.0.0.1:8765/mcp",
     )
 
 
-async def run_stdio_proxy(daemon_url: str = "http://127.0.0.1:8765/mcp",
+async def run_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
                           settings: Any = None, timeout: float | None = None) -> None:
     await create_stdio_proxy(daemon_url, settings, timeout).run_async(
         transport="stdio", show_banner=False,

@@ -17,7 +17,7 @@ import time
 from typing import Any
 import urllib.request
 
-from .config import Settings
+from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, Settings
 from .server import create_application
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
 
@@ -111,7 +111,7 @@ def get_daemon_pid(runtime_dir: Path) -> int | None:
     return None
 
 
-def is_daemon_running(port: int = 8765, host: str = "127.0.0.1") -> bool:
+def is_daemon_running(port: int = DEFAULT_DAEMON_PORT, host: str = DEFAULT_DAEMON_HOST) -> bool:
     """Check HTTP liveness, independently of model/index readiness."""
     try:
         with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=1.0) as response:
@@ -122,8 +122,8 @@ def is_daemon_running(port: int = 8765, host: str = "127.0.0.1") -> bool:
 
 def start_daemon_process(
     settings: Settings | None = None,
-    port: int = 8765,
-    host: str = "127.0.0.1",
+    port: int = DEFAULT_DAEMON_PORT,
+    host: str = DEFAULT_DAEMON_HOST,
     timeout: float | None = None,
 ) -> int:
     """Start the daemon in a background process and wait for its listener."""
@@ -232,8 +232,8 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
 
 def stop_daemon_process(
     settings: Settings | None = None,
-    port: int = 8765,
-    host: str = "127.0.0.1",
+    port: int = DEFAULT_DAEMON_PORT,
+    host: str = DEFAULT_DAEMON_HOST,
     timeout: float = 5.0,
 ) -> bool:
     """Stop the background daemon process if running."""
@@ -270,7 +270,7 @@ def stop_daemon_process(
     return not is_daemon_running(port=port, host=host)
 
 
-def run_daemon(settings: Settings, host: str = "127.0.0.1", port: int = 8765) -> None:
+def run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int = DEFAULT_DAEMON_PORT) -> None:
     with daemon_logging(settings.runtime_dir, console=os.environ.get("KNOWLEDGE_DAEMON_BACKGROUND") != "1"):
         try:
             logging.getLogger(__name__).warning("", extra={"event_code": "daemon_starting"})
@@ -280,7 +280,7 @@ def run_daemon(settings: Settings, host: str = "127.0.0.1", port: int = 8765) ->
             raise
 
 
-def _run_daemon(settings: Settings, host: str = "127.0.0.1", port: int = 8765) -> None:
+def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int = DEFAULT_DAEMON_PORT) -> None:
     """Open HTTP first; the lifespan owns initialization and shared models."""
 
     pid_path = settings.runtime_dir / "daemon.pid"

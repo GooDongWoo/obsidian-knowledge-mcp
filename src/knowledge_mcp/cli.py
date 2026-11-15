@@ -6,6 +6,8 @@ from dataclasses import asdict, replace
 import os
 import sys
 
+from .config import DEFAULT_DAEMON_HOST as _DEFAULT_DAEMON_HOST
+from .config import DEFAULT_DAEMON_PORT as _DEFAULT_DAEMON_PORT
 from .config import Settings, _load_env_file
 from .qdrant_process import ensure_qdrant
 
@@ -26,8 +28,8 @@ MODEL_COLLECTIONS = {
     "dragonkue/BGE-m3-ko": "obsidian_knowledge_bge_m3_ko_v1",
 }
 
-DEFAULT_DAEMON_HOST = os.environ.get("KNOWLEDGE_DAEMON_HOST", "127.0.0.1")
-DEFAULT_DAEMON_PORT = int(os.environ.get("KNOWLEDGE_DAEMON_PORT", "8765"))
+DEFAULT_DAEMON_HOST = os.environ.get("KNOWLEDGE_DAEMON_HOST", _DEFAULT_DAEMON_HOST)
+DEFAULT_DAEMON_PORT = int(os.environ.get("KNOWLEDGE_DAEMON_PORT", str(_DEFAULT_DAEMON_PORT)))
 
 
 def model_settings(settings: Settings) -> dict[str, Settings]:
