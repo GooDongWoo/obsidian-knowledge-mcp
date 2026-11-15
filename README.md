@@ -24,7 +24,7 @@ In a modern development setup, multiple AI agents (e.g., **Codex**, **Claude Cod
 
 ### 1.3 The Solution: Single HTTP Daemon + Lightweight Stdio Protocol Proxy
 To permanently solve these resource bottlenecks, the architecture was restructured:
-1. **Single HTTP Daemon**: A dedicated background service (`FastMCP 4.0.10`, MCP SDK `2.2.0`) hosts **one** shared copy of the embedding and re-ranking models. Actual memory depends on precision, inputs and allocator state. It serves Streamable HTTP at `http://127.0.0.1:8765/mcp` and process health at `/health`.
+1. **Single HTTP Daemon**: A dedicated background service (`FastMCP 4.0.10`, MCP SDK `2.2.0`) hosts **one** shared copy of the embedding and re-ranking models. Actual memory depends on precision, inputs and allocator state. It serves Streamable HTTP at `http://127.0.0.1:28765/mcp` and process health at `/health`.
 2. **Lightweight Stdio Protocol Proxy**: AI clients launch `knowledge-mcp serve` without importing heavy ML libraries. The official FastMCP proxy mirrors the client's protocol era: modern clients use MCP `2026-07-28` on both sides, while legacy clients retain normal initialize-based negotiation. Modern `server/discover` requests are supported without a forced legacy fallback.
 3. **5-Layer Resource Guardrails**:
    - **CPU Thread Clamping**: PyTorch inference defaults to 4 threads, clamped to the available CPU count. This controls inference parallelism; CPU utilization can still spike.
@@ -80,9 +80,9 @@ The [2026-10-21 BF16 results and cutover runbook](docs/2026-10-21-bf16-inference
          │  (stdio)
          ▼
 [ Stdio Protocol Proxy ]  <-- Official FastMCP proxy per client; era mirroring
-         │  (Streamable HTTP: http://127.0.0.1:8765/mcp)
+         │  (Streamable HTTP: http://127.0.0.1:28765/mcp)
          ▼
-[ Single HTTP Daemon (Port 8765, /health) ]
+[ Single HTTP Daemon (Port 28765, /health) ]
    ├── BGE-m3-ko Embedding Model (GPU / CUDA)
    ├── bge-reranker-v2-m3-ko (CUDA/CPU Warmup)
    └── FastMCP Tools: qdrant-find, knowledge-index-status, knowledge-index-sync
@@ -266,7 +266,7 @@ startup_timeout_sec = 900
 Register in your workspace MCP configuration with `--client antigravity` and the corresponding environment variables.
 
 ### 5.4 Existing Clients and Direct HTTP
-For stdio clients, retain the `serve` command and point it to the new checkout's `.venv\Scripts\knowledge-mcp.exe`. For direct HTTP clients, change the URL from `/sse` to `http://127.0.0.1:8765/mcp` and select Streamable HTTP transport. Legacy client compatibility does not require the old `/sse` endpoint.
+For stdio clients, retain the `serve` command and point it to the new checkout's `.venv\Scripts\knowledge-mcp.exe`. For direct HTTP clients, change the URL from `/sse` to `http://127.0.0.1:28765/mcp` and select Streamable HTTP transport. Legacy client compatibility does not require the old `/sse` endpoint.
 
 During cutover, close the old clients/proxies, stop the old daemon, and confirm its port/PID has been released before starting the new daemon. Check `/health`, discovery, the tool list, and a search, then reconnect clients. Do not run both daemons against the same runtime directory/port. To roll back, stop the new clients/daemon and restore the retained original checkout, environment, and client settings (including `/sse` for old direct HTTP configurations); do not delete the index.
 

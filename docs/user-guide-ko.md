@@ -14,7 +14,7 @@
          │  (stdio)
          ▼
 [ Stdio Protocol Proxy ]  <-- 클라이언트마다 공식 FastMCP 프록시 실행
-         │  (Streamable HTTP: http://127.0.0.1:8765/mcp)
+         │  (Streamable HTTP: http://127.0.0.1:28765/mcp)
          ▼
 [ Single HTTP Daemon (단일 백그라운드 프로세스, /health) ]
    ├── BGE-m3-ko 임베딩 (GPU / CUDA)
@@ -168,10 +168,10 @@ CPU 질의로 BF16 컬렉션을 읽는 것은 제한된 실검증을 통과했�
 & $mcp daemon stop
 
 # 데몬 포그라운드 실행 (디버깅 및 실시간 로그 확인용)
-& $mcp daemon run --port 8765
+& $mcp daemon run --port 28765
 ```
 
-MCP endpoint는 `http://127.0.0.1:8765/mcp`, 프로세스 health endpoint는 `http://127.0.0.1:8765/health`입니다. `/health` 성공만으로 protocol 동작을 확인할 수는 없으므로 discovery, 도구 목록, 검색도 확인하세요.
+MCP endpoint는 `http://127.0.0.1:28765/mcp`, 프로세스 health endpoint는 `http://127.0.0.1:28765/health`입니다. `/health` 성공만으로 protocol 동작을 확인할 수는 없으므로 discovery, 도구 목록, 검색도 확인하세요.
 
 ---
 
@@ -220,7 +220,7 @@ startup_timeout_sec = 900
 
 ### 4.4 기존 설정 전환 및 롤백
 
-stdio 등록은 `serve` 명령을 유지하면서 실행 파일 경로를 **새 checkout의 `.venv\Scripts\knowledge-mcp.exe`**로 바꿉니다. 직접 HTTP 등록은 기존 `/sse` URL을 `http://127.0.0.1:8765/mcp`로 바꾸고 transport를 Streamable HTTP로 선택합니다. 구 클라이언트 호환성도 새 `/mcp`에서 제공됩니다.
+stdio 등록은 `serve` 명령을 유지하면서 실행 파일 경로를 **새 checkout의 `.venv\Scripts\knowledge-mcp.exe`**로 바꿉니다. 직접 HTTP 등록은 기존 `/sse` URL을 `http://127.0.0.1:28765/mcp`로 바꾸고 transport를 Streamable HTTP로 선택합니다. 구 클라이언트 호환성도 새 `/mcp`에서 제공됩니다.
 
 1. 구 클라이언트와 프록시를 종료하고 구 환경의 데몬을 중지합니다.
 2. 기존 포트와 PID가 해제된 뒤 새 환경의 데몬을 시작합니다. 동일 runtime directory/포트에서 구·신 데몬을 함께 실행하지 마세요.
@@ -294,7 +294,7 @@ $env:KNOWLEDGE_QDRANT_EXECUTABLE = "C:/Tools/qdrant-1.19.1/qdrant.exe"
 $env:KNOWLEDGE_QDRANT_NATIVE_STORAGE = "C:/Users/YourName/qdrant-native"
 ```
 
-네이티브 기본 저장소는 사용자 홈의 `%USERPROFILE%/.knowledge-qdrant/<프로젝트 경로 해시>`입니다. 짧은 경로는 Windows Gridstore의 긴 경로 실패를 방지합니다. 빈 폴더에만 `.knowledge-native-owner.json`을 생성하며, 표식 없는 임의의 기존 데이터 폴더는 거부합니다. 기본 경로 외에 별도 디렉터리를 사용하려면 `KNOWLEDGE_QDRANT_NATIVE_STORAGE` 환경 변수를 지정하세요. 정상 응답하는 localhost Qdrant 인스턴스(127.0.0.1:26333)가 이미 실행 중이면 감지하여 우선 재사용합니다. 현재 기본 포트는 Qdrant HTTP 26333/gRPC 26334, MCP 8765입니다. 구 URL 입력 6333은 26333으로 정규화됩니다.
+네이티브 기본 저장소는 사용자 홈의 `%USERPROFILE%/.knowledge-qdrant/<프로젝트 경로 해시>`입니다. 짧은 경로는 Windows Gridstore의 긴 경로 실패를 방지합니다. 빈 폴더에만 `.knowledge-native-owner.json`을 생성하며, 표식 없는 임의의 기존 데이터 폴더는 거부합니다. 기본 경로 외에 별도 디렉터리를 사용하려면 `KNOWLEDGE_QDRANT_NATIVE_STORAGE` 환경 변수를 지정하세요. 정상 응답하는 localhost Qdrant 인스턴스(127.0.0.1:26333)가 이미 실행 중이면 감지하여 우선 재사용합니다. 현재 기본 포트는 Qdrant HTTP 26333/gRPC 26334, MCP 28765입니다. 구 URL 입력 6333은 26333으로 정규화됩니다.
 
 데이터 백업, snapshot 복원, 검증 및 선택적 서비스 등록에 대한 자세한 내용은 [Qdrant 상태 진단 및 색인 모니터링 가이드](qdrant-status-and-diagnostics.md#native-qdrant-migration)를 참조하세요. 복원이나 롤백이 필요한 경우 백업 데이터를 새로운 네이티브 저장소에 직접 복원합니다.
 
