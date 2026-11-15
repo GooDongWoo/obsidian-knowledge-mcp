@@ -8,6 +8,10 @@ DENSE_MODELS = (
     "dragonkue/BGE-m3-ko",
 )
 
+DEFAULT_DAEMON_HOST = "127.0.0.1"
+DEFAULT_DAEMON_PORT = 28765
+DEFAULT_DAEMON_URL = f"http://{DEFAULT_DAEMON_HOST}:{DEFAULT_DAEMON_PORT}/mcp"
+
 
 def _load_env_file(project_dir: Path | None = None) -> None:
     """Load variables from .env file into os.environ if present."""

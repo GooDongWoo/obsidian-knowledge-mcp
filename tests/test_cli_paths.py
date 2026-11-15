@@ -212,7 +212,20 @@ def test_serve_proxy_starts_daemon_and_proxies(tmp_path, monkeypatch):
     assert cli.main(["serve"]) == 0
     assert "start_daemon" in calls
     proxy_call = next(c for c in calls if isinstance(c, tuple) and c[0] == "proxy")
-    assert proxy_call[1][0] == "http://127.0.0.1:8765/mcp"
+    assert proxy_call[1][0] == "http://127.0.0.1:28765/mcp"
+
+
+def test_daemon_default_port_is_28765():
+    from knowledge_mcp.cli import _parser
+    from knowledge_mcp.config import DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL
+    from knowledge_mcp.proxy import create_stdio_proxy
+    import inspect
+
+    assert DEFAULT_DAEMON_PORT == 28765
+    assert DEFAULT_DAEMON_URL == "http://127.0.0.1:28765/mcp"
+    assert _parser().parse_args(["serve"]).port == 28765
+    assert _parser().parse_args(["daemon", "start"]).port == 28765
+    assert inspect.signature(create_stdio_proxy).parameters["daemon_url"].default == "http://127.0.0.1:28765/mcp"
 
 
 def test_cli_import_keeps_ml_out_of_client_process():
