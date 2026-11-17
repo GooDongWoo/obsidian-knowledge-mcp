@@ -213,10 +213,25 @@ class KnowledgeStore:
         candidates = []
         for point in response.points:
             payload = point.payload or {}
+            metadata = dict(payload.get("metadata") or {})
+            raw_code_blocks = metadata.pop("code_blocks", None)
+            code_blocks = (
+                [item for item in raw_code_blocks if isinstance(item, str) and item.strip()]
+                if isinstance(raw_code_blocks, list)
+                else []
+            )
+            raw_related = metadata.pop("related_links_lines", None)
+            related_links_lines = (
+                raw_related if isinstance(raw_related, str) and raw_related.strip() else None
+            )
             candidates.append(SearchResult(
-                point_id=str(point.id), document=payload["document"],
+                point_id=str(point.id),
+                document=payload["document"],
                 embedding_text=usable_embedding_text(payload.get("embedding_text")),
-                score=point.score, **payload["metadata"],
+                score=point.score,
+                code_blocks=code_blocks,
+                related_links_lines=related_links_lines,
+                **metadata,
             ))
         return candidates
 

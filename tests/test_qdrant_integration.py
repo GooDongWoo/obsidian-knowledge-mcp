@@ -367,3 +367,87 @@ async def test_metadata_generation_preserves_file_hash_and_old_points_until_clea
     assert old_point.payload["document"] == new_point.payload["document"] == source_chunk.document
     assert not await store.client.retrieve(store.settings.collection_name, previous)
     assert len(await store.client.retrieve(store.settings.collection_name, updated)) == 1
+
+
+@pytest.mark.anyio
+async def test_code_blocks_and_related_links_round_trip(store):
+    path = store.settings.vault_root / "note.md"
+    path.write_text(
+        "\n".join(
+            [
+                "---",
+                "title: 코드 포인터 테스트",
+                "---",
+                "# 본문 섹션",
+                "핵심 설명 본문 토큰",
+                "```python",
+                "secret_code_token = 1",
+                "```",
+                "## 🔗 연결된 지식 (Links)",
+                "- [[other|타문서링크]]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    source = parse_source(path, store.settings)
+    chunks = chunk_document(source, WhitespaceTokenizer())
+    assert len(chunks) == 1
+    assert chunks[0].code_blocks == ("L6-L8 (python)",)
+    assert chunks[0].related_links_lines == "L9-L10"
+
+    await store.replace_generation(
+        source.source_path, "g-v2", chunks, file_hash=sha256(path.read_bytes()).hexdigest()
+    )
+    candidates = await store.hybrid_candidates(SearchRequest(query="핵심 설명 본문 토큰"))
+    results = await store.hybrid_search(SearchRequest(query="핵심 설명 본문 토큰"))
+
+    assert len(candidates) == 1
+    assert len(results) == 1
+    for item in (candidates[0], results[0]):
+        assert item.document == "핵심 설명 본문 토큰"
+        assert "secret_code_token" not in item.document
+        assert "secret_code_token" not in (item.embedding_text or "")
+        assert "타문서링크" not in item.document
+        assert "타문서링크" not in (item.embedding_text or "")
+        assert item.code_blocks == ["L6-L8 (python)"]
+        assert item.related_links_lines == "L9-L10"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "code_blocks_value", "related_value", "expected_blocks", "expected_related"),
+    [
+        ("missing", None, None, [], None),
+        ("malformed_types", "L1-L2", 42, [], None),
+        ("malformed_items", ["L1-L2 (python)", 99, "  "], "   ", ["L1-L2 (python)"], None),
+        ("non_str_list_and_list_related", [1, None], ["L3-L4"], [], None),
+    ],
+)
+async def test_legacy_and_malformed_code_blocks_metadata_defaults_safely(
+    store, mode, code_blocks_value, related_value, expected_blocks, expected_related
+):
+    name = store.settings.collection_name
+    point_ids = await store.replace_generation("legacy.md", "g1", [chunk("legacy.md")], file_hash="a" * 64)
+    if mode == "missing":
+        await store.client.delete_payload(
+            name, ["metadata.code_blocks", "metadata.related_links_lines"], point_ids, wait=True
+        )
+    else:
+        record, = await store.client.retrieve(name, point_ids, with_payload=True)
+        await store.client.set_payload(
+            name,
+            {
+                "metadata": {
+                    **record.payload["metadata"],
+                    "code_blocks": code_blocks_value,
+                    "related_links_lines": related_value,
+                }
+            },
+            points=point_ids,
+            wait=True,
+        )
+
+    candidate, = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파"))
+    assert candidate.code_blocks == expected_blocks
+    assert candidate.related_links_lines == expected_related
