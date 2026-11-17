@@ -194,3 +194,221 @@ def test_empty_pdf_returns_a_skipped_no_text_document(settings):
 
     assert document.status == "skipped_no_text"
     assert document.sections == ()
+
+
+def test_markdown_excludes_fenced_code_blocks_and_records_line_pointers(settings):
+    source = settings.vault_root / "code-blocks.md"
+    source.write_text(
+        "\n".join(
+            [
+                "---",
+                "title: 코드 블록 테스트",
+                "---",
+                "",
+                "# 개요",
+                "",
+                "문장 안의 `inline_id` 식별자는 유지되고 설명 산문도 남는다.",
+                "",
+                "## 구현 세부",
+                "```python",
+                "# 파이썬 주석",
+                "def solve(x):",
+                "    return x + 1",
+                "```",
+                "",
+                "중간 설명 문단은 `inline_helper`를 호출해 동작한다.",
+                "",
+                "~~~mermaid",
+                "graph TD",
+                "    A --> B",
+                "~~~",
+                "",
+                "마무리 설명 문단.",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    doc = parse_source(source, settings)
+    chunks = chunk_document(doc, WhitespaceTokenizer())
+
+    assert doc.related_links_lines is None
+    assert len(chunks) == 2
+    assert chunks[0].code_blocks == ()
+    assert "`inline_id`" in chunks[0].document
+    assert chunks[1].heading_path == ("개요", "구현 세부")
+    assert chunks[1].code_blocks == ("L10-L14 (python)", "L18-L21 (mermaid)")
+    assert chunks[1].document == "중간 설명 문단은 `inline_helper`를 호출해 동작한다.\n\n마무리 설명 문단."
+    for chunk in chunks:
+        assert "파이썬 주석" not in chunk.document
+        assert "파이썬 주석" not in chunk.embedding_text
+        assert "def solve" not in chunk.document
+        assert "def solve" not in chunk.embedding_text
+        assert "graph TD" not in chunk.document
+        assert "graph TD" not in chunk.embedding_text
+        assert all("파이썬 주석" not in heading for heading in chunk.heading_path)
+
+
+def test_code_only_heading_preserves_heading_chunk_with_pointer(settings):
+    source = settings.vault_root / "code-only-heading.md"
+    source.write_text(
+        "\n".join(
+            [
+                "# 자료구조",
+                "",
+                "### 우선순위 큐 (std::priority_queue)",
+                "",
+                "```cpp",
+                "#include <queue>",
+                "std::priority_queue<int> pq;",
+                "pq.push(1);",
+                "```",
+                "",
+                "### 일반 설명",
+                "",
+                "힙 속성을 유지하며 최댓값을 꺼낸다.",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    doc = parse_source(source, settings)
+    chunks = chunk_document(doc, WhitespaceTokenizer())
+
+    assert len(chunks) == 2
+    assert chunks[0].document == "우선순위 큐 (std::priority_queue)"
+    assert chunks[0].heading_path == ("자료구조", "우선순위 큐 (std::priority_queue)")
+    assert chunks[0].start_line == 3
+    assert chunks[0].end_line == 3
+    assert chunks[0].code_blocks == ("L5-L9 (cpp)",)
+    assert "priority_queue<int> pq" not in chunks[0].embedding_text
+    assert chunks[1].document == "힙 속성을 유지하며 최댓값을 꺼낸다."
+    assert chunks[1].code_blocks == ()
+
+
+def test_markdown_excludes_trailing_related_sections_and_keeps_official_sources(settings):
+    trailing_source = settings.vault_root / "trailing-links.md"
+    trailing_source.write_text(
+        "\n".join(
+            [
+                "---",
+                "title: RAG 설계 노트",
+                "---",
+                "",
+                "# 핵심 개념",
+                "",
+                "검색과 생성의 결합 원리.",
+                "",
+                "## 공식 출처와 확인 범위",
+                "",
+                "공식 문서 v1.2 기준 확인 완료.",
+                "",
+                "## 5. 🔗 내 경험 연결 & 흔한 오해",
+                "",
+                "### 5.1 내 경험과 연결하기",
+                "",
+                "프로젝트에서 임계값을 직접 조정했다.",
+                "",
+                "",
+                "## 7. 🔗 연결된 지식 (Links)",
+                "- [[40_Resources/other|다른 노트]]",
+                "",
+                "### 관련 하위",
+                "- [[10_Daily/2026-11-16|어제 일기]]",
+                "- [[20_Projects/alpha|알파 프로젝트]]",
+                "- [[30_Areas/notes|영역 노트]]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    trailing_doc = parse_source(trailing_source, settings)
+    trailing_chunks = chunk_document(trailing_doc, WhitespaceTokenizer())
+
+    assert trailing_doc.related_links_lines == "L20-L26"
+    assert len(trailing_chunks) == 3
+    assert all(chunk.related_links_lines == "L20-L26" for chunk in trailing_chunks)
+    combined = "\n".join(chunk.document for chunk in trailing_chunks)
+    assert "공식 문서 v1.2 기준 확인 완료." in combined
+    assert "프로젝트에서 임계값을 직접 조정했다." in combined
+    for excluded in ("40_Resources/other", "관련 하위", "20_Projects/alpha"):
+        assert all(excluded not in chunk.document and excluded not in chunk.embedding_text for chunk in trailing_chunks)
+
+    dashboard_source = settings.vault_root / "dashboard.md"
+    dashboard_source.write_text(
+        "\n".join(
+            [
+                "# 볼트 대시보드",
+                "",
+                "## 🔗 연결된 지식 (Links)",
+                "- [[hub/one|허브 1]]",
+                "- [[hub/two|허브 2]]",
+                "",
+                "## 사용 원칙",
+                "",
+                "출처 날짜를 항상 기록한다.",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    dashboard_doc = parse_source(dashboard_source, settings)
+    dashboard_chunks = chunk_document(dashboard_doc, WhitespaceTokenizer())
+
+    assert dashboard_doc.related_links_lines == "L3-L5"
+    assert len(dashboard_chunks) == 1
+    assert dashboard_chunks[0].heading_path == ("볼트 대시보드", "사용 원칙")
+    assert dashboard_chunks[0].document == "출처 날짜를 항상 기록한다."
+    assert dashboard_chunks[0].related_links_lines == "L3-L5"
+    assert "hub/one" not in dashboard_chunks[0].embedding_text
+
+
+def test_markdown_fence_and_related_section_edge_cases(settings):
+    source = settings.vault_root / "edge-cases.md"
+    source.write_text(
+        "\n".join(
+            [
+                "# 문서 제목",                          # 1
+                "````markdown",                         # 2
+                "```",                                  # 3
+                "# not a heading",                      # 4
+                "```",                                  # 5
+                "````",                                 # 6
+                "",                                     # 7
+                "## 무언어 펜스",                        # 8
+                "본문 설명.",                            # 9
+                "```",                                  # 10
+                "plain block",                          # 11
+                "```",                                  # 12
+                "",                                     # 13
+                "## 🧭 시작 위치 및 관련 문서 (Quick Links)", # 14
+                "```bash",                              # 15
+                "# comment inside ignored section",     # 16
+                "```",                                  # 17
+                "- [[a|첫 링크]]",                       # 18
+                "",                                     # 19
+                "## 3.1 📚 관련 문서",                   # 20
+                "- [[b|둘째 링크]]",                     # 21
+                "",                                     # 22
+                "## 마지막 본문",                        # 23
+                "끝 단락.",                              # 24
+                "~~~text",                              # 25 (unclosed fence at EOF)
+                "unclosed line",                        # 26
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    doc = parse_source(source, settings)
+    chunks = chunk_document(doc, WhitespaceTokenizer())
+
+    assert doc.related_links_lines == "L14-L18, L20-L21"
+    assert [c.document for c in chunks] == ["문서 제목", "본문 설명.", "끝 단락."]
+    assert chunks[0].code_blocks == ("L2-L6 (markdown)",)
+    assert chunks[1].code_blocks == ("L10-L12",)
+    assert chunks[2].code_blocks == ("L25-L26 (text)",)
+    assert all(c.related_links_lines == "L14-L18, L20-L21" for c in chunks)

@@ -222,3 +222,47 @@ async def test_empty_search_logs_requested_without_inventing_application(setting
     assert await application.find(query="q") == []
     with sqlite3.connect(settings.runtime_dir / "state.sqlite3") as connection:
         assert connection.execute("SELECT rerank_requested, rerank_applied, error_code FROM queries").fetchall() == [(1, 0, None)]
+
+
+@pytest.mark.anyio
+async def test_find_tool_exposes_code_blocks_and_related_links_without_logging_them(settings):
+    import json
+    from fastmcp import Client
+    from knowledge_mcp.server import create_application
+
+    class PointerStore(FakeStore):
+        async def hybrid_search(self, request):
+            return [
+                SearchResult(
+                    point_id="p1",
+                    document="본문 내용",
+                    source_path="note.md",
+                    document_type="other",
+                    file_type="md",
+                    security_level="public",
+                    created_at="2025-01-01T00:00:00+09:00",
+                    modified_at="2025-01-02T00:00:00+09:00",
+                    score=0.9,
+                    start_line=3,
+                    end_line=5,
+                    code_blocks=["L10-L14 (python)"],
+                    related_links_lines="L20-L26",
+                    embedding_text="internal title\n본문 내용",
+                )
+            ]
+
+    application = create_application(settings, PointerStore(), OperationLog(settings.runtime_dir))
+    async with Client(application.mcp) as client:
+        tool_result = await client.call_tool("qdrant-find", {"query": "포인터 검색"})
+
+    text_payload = json.loads(tool_result.content[0].text)
+    structured = tool_result.data["result"] if isinstance(tool_result.data, dict) else tool_result.data
+    assert text_payload["code_blocks"] == ["L10-L14 (python)"]
+    assert text_payload["related_links_lines"] == "L20-L26"
+    assert structured[0]["code_blocks"] == ["L10-L14 (python)"]
+    assert structured[0]["related_links_lines"] == "L20-L26"
+    assert "embedding_text" not in text_payload
+
+    db_text = application.operation_log.database_text_for_test()
+    for sensitive in ("포인터 검색", "note.md", "본문 내용", "L10-L14 (python)", "L20-L26", "internal title"):
+        assert sensitive not in db_text

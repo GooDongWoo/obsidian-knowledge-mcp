@@ -17,7 +17,7 @@ from .state import Manifest, ManifestEntry, OperationLog, async_index_lock, run_
 
 
 # Bump the implementation version whenever parsing/chunking semantics change.
-PARSER_CHUNKER_SCHEMA = "documents-v1:400:60"
+PARSER_CHUNKER_SCHEMA = "documents-v2:400:60"
 BACKFILL_BATCH_SIZE = 64
 INDEXABLE_STATUSES = {"ready", "skipped_no_text", "skipped_large_file"}
 
@@ -318,6 +318,8 @@ class KnowledgeIndexer:
                 or type(metadata.get("chunk_index")) is not int
                 or metadata["chunk_index"] != index or chunk.chunk_index != index
                 or metadata.get("heading_path") != list(chunk.heading_path)
+                or metadata.get("code_blocks", []) != list(chunk.code_blocks)
+                or metadata.get("related_links_lines") != chunk.related_links_lines
             ):
                 raise ValueError("Stored point differs from the reproduced chunk")
             if "embedding_text" in payload:

@@ -50,6 +50,8 @@ class SearchResult(BaseModel):
     end_line: int | None = None
     page: int | None = None
     paragraph_index: int | None = None
+    code_blocks: list[str] = Field(default_factory=list)
+    related_links_lines: str | None = None
     score: float = Field(allow_inf_nan=False, description="RRF fusion score, or raw CrossEncoder relevance score when rerank_applied=True.")
     rerank_requested: bool = False
     rerank_applied: bool = False

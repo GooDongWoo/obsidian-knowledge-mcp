@@ -541,7 +541,7 @@ async def test_generation_changes_with_indexing_configuration(indexer, monkeypat
     source = indexer.settings.vault_root / "sample.md"
     before_hash, before_generation = indexer._fingerprint(source)
     if configuration == "schema":
-        monkeypatch.setattr(module, "PARSER_CHUNKER_SCHEMA", "documents-v2:400:60")
+        monkeypatch.setattr(module, "PARSER_CHUNKER_SCHEMA", "documents-v3:400:60")
     elif configuration == "dense":
         indexer.settings = replace(indexer.settings, dense_model="test/model-v2")
     else:
@@ -781,9 +781,86 @@ async def test_parser_version_change_invalidates_stat_cache(indexer, monkeypatch
 
     await indexer.sync()
     before = indexer.manifest.completed_files()["sample.md"]
-    monkeypatch.setattr(module, "PARSER_CHUNKER_SCHEMA", "documents-v2:400:60")
+    monkeypatch.setattr(module, "PARSER_CHUNKER_SCHEMA", "documents-v3:400:60")
     result = await indexer.sync()
     after = indexer.manifest.completed_files()["sample.md"]
     assert result.changed == 1 and result.failed == 0
     assert after.content_hash == before.content_hash
     assert after.indexing_version != before.indexing_version
+
+
+@pytest.mark.anyio
+async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, monkeypatch):
+    import knowledge_mcp.indexer as module
+
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text(
+        "\n".join(
+            [
+                "# Sample",
+                "Original source body",
+                "```python",
+                "secret_code = 123",
+                "```",
+                "## 🔗 연결된 지식 (Links)",
+                "- [[other|연결대상]]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(module, "PARSER_CHUNKER_SCHEMA", "documents-v1:400:60")
+        initial = await indexer.sync()
+        assert initial.added == 1 and initial.failed == 0
+    v1_ids = {point.id for point in await points(indexer)}
+    assert module.PARSER_CHUNKER_SCHEMA == "documents-v2:400:60"
+
+    result = await indexer.sync()
+    current = await points(indexer)
+    assert (result.changed, result.failed) == (1, 0)
+    assert len(current) == 1
+    assert current[0].id not in v1_ids
+    assert current[0].payload["document"] == "Original source body"
+    assert current[0].payload["metadata"]["code_blocks"] == ["L3-L5 (python)"]
+    assert current[0].payload["metadata"]["related_links_lines"] == "L6-L7"
+    assert "secret_code" not in current[0].payload["document"]
+    assert "연결대상" not in current[0].payload["document"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("field", ["code_blocks", "related_links_lines", "missing_code_blocks"])
+async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_mismatch(indexer, field):
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text(
+        "\n".join(
+            [
+                "# Sample",
+                "Original source body",
+                "```python",
+                "code_line = 1",
+                "```",
+                "## 🔗 연결된 지식 (Links)",
+                "- [[other|링크]]",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert (await indexer.sync()).added == 1
+    point, = await legacy_point_records(indexer)
+    client = indexer.store.client
+    collection = indexer.settings.collection_name
+    if field == "missing_code_blocks":
+        await client.delete_payload(collection, keys=["metadata.code_blocks"], points=[point.id], wait=True)
+    else:
+        altered = {**point.payload["metadata"]}
+        if field == "code_blocks":
+            altered["code_blocks"] = ["L99-L100 (python)"]
+        else:
+            altered["related_links_lines"] = "L99-L100"
+        await client.set_payload(collection, {"metadata": altered}, points=[point.id], wait=True)
+
+    summary = await indexer.backfill_embedding_text(apply=True)
+    assert summary.blocked_sources > 0
+    assert summary.updated_points == 0
