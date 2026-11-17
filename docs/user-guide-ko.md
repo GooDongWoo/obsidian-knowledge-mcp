@@ -253,6 +253,8 @@ Obsidian Vault에서 밀집 벡터(`BGE-m3-ko`)와 희소 BM25를 결합한 하�
 
 상태의 리랭커 `device`는 실제 `cuda`/`cpu`이고 초기화 전 또는 초기화 실패 시 `null`입니다. `loaded`와 `last_fallback`도 제공합니다. CPU 선택 코드는 `reranker_cuda_unavailable` 또는 `reranker_cuda_init_failed`로 RRF 폴백과 구분됩니다. 이후 추론이 성공하면 최근 추론 실패 코드는 디바이스 선택 코드(CUDA 성공 시 null)로 돌아갑니다. 이 상태는 Qdrant를 다시 조회하지 않고 매 상태 요청에서 갱신합니다.
 
+마크다운 청킹 전략 `documents-v2:400:60`에서는 펜스 코드 블록(` ``` `, `~~~`, `mermaid`·`text` 포함)과 문서 말미의 명시적 연관 문서 섹션(`🔗 연결된 지식 (Links)`, `연결`, `관련 기록/문서`, `원기록` 등)을 임베딩(`embedding_text`), BM25(`document`), 리랭커 입력에서 제외하고 인라인 백틱 식별자만 유지합니다. 산문 없이 코드 블록만 있는 헤딩 섹션은 헤딩 텍스트로 최소 청크를 보존합니다. 생략된 위치는 `SearchResult`의 별도 필드인 `code_blocks`(예: `["L88-L111 (python)"]`)와 `related_links_lines`(예: `"L185-L194"`)로 반환하므로, 코드 원문이나 연관 문서 탐색이 필요할 때 해당 줄 범위만 열람할 수 있습니다.
+
 **에이전트 대화창 호출 예시**:
 > "obsidian_knowledge의 qdrant-find로 'CUDA 가속' 관련 문서를 찾아줘. 출처 경로와 줄 번호도 포함해줘."  
 > "qdrant-find에서 query='논문 아이디어', document_type=['research'], rerank=true, limit=5로 찾아줘."

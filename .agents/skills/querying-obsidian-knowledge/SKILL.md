@@ -54,7 +54,7 @@ The invocation method for `obsidian_knowledge` MCP tools may differ depending on
 #### Parameter Constraints
 - `query` (string, required): Search query string (minimum 1 character excluding whitespace).
 - `limit` (integer, default: 8): **Range of 1 to 20 required** (must never exceed 20 due to the `le=20` constraint).
-- `rerank` (boolean, default: `false`):
+- `rerank` (boolean, default: `true`):
   - `false`: RRF (Dense + BM25) hybrid fusion score (0 to less than 1).
   - `true`: Cross-Encoder (`bge-reranker-v2-m3-ko`) second-stage reranking score. Recommended when semantic relevance is critical.
 - `include_private` (boolean, default: `false`): Whether to include `security: private` documents. Set to `true` only when the user explicitly requests or approves including private documents.
@@ -69,11 +69,13 @@ Search results are returned in the following structure:
 ```json
 {
   "source_path": "Vault relative path (e.g., 20_Projects/.../note.md)",
-  "document": "Chunk body text",
+  "document": "Chunk body text (without fenced code blocks or trailing related-links sections)",
   "heading_path": ["Main Heading", "Subheading"],
   "start_line": 15,
   "end_line": 32,
   "page": null,
+  "code_blocks": ["L88-L111 (python)"],
+  "related_links_lines": "L185-L194",
   "score": 0.032,
   "document_type": "diary",
   "file_type": "md",
@@ -82,7 +84,8 @@ Search results are returned in the following structure:
   "modified_at": "..."
 }
 ```
-- **Source Verification**: When checking the original text with `view_file`, refer to `source_path` along with `start_line` ~ `end_line` and `heading_path` to understand the exact context.
+- **Source Verification**: When checking the original text with `view_file` or `read_file`, refer to `source_path` along with `start_line`~`end_line` and `heading_path` to understand the exact context.
+- **Code Blocks & Related Links Pointers**: Under chunking schema `documents-v2:400:60`, fenced code blocks (` ``` `, `~~~`) and explicit trailing related-document sections are excluded from `document` and `embedding_text` during indexing. When code details or linked notes are relevant to the task, inspect the line ranges reported in `code_blocks` (e.g., `L88-L111`) and `related_links_lines` (e.g., `L185-L194`) directly in `source_path`.
 
 ---
 
