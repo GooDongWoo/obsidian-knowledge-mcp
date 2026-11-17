@@ -50,6 +50,7 @@ The [2026-10-21 BF16 results and cutover runbook](docs/2026-10-21-bf16-inference
 - **Sparse BM25 Index**: Built directly inside Qdrant to capture exact technical terms, symbols, and code identifiers.
 - **Reciprocal Rank Fusion (RRF)**: Merges dense and sparse candidates into a unified rank.
 - **Cross-Encoder Re-ranking**: Second-stage re-ranking defaults to enabled via `dragonkue/bge-reranker-v2-m3-ko`, using CUDA when available and CPU when CUDA is unavailable or initialization fails.
+- **Markdown Chunking v2 (`documents-v2:400:60`)**: Excludes fenced code blocks (` ``` `, `~~~`, including `mermaid` and `text` blocks) and explicit trailing related-document sections (such as `🔗 연결된 지식 (Links)`, `연결`, `관련 문서`, `원기록`) from `document` and `embedding_text` while keeping inline backtick identifiers and preserving heading-only fallback chunks for code-only headings. Omitted line ranges are surfaced separately in `SearchResult.code_blocks` (e.g., `["L88-L111 (python)"]`) and `SearchResult.related_links_lines` (e.g., `"L185-L194"`) for on-demand source reading.
 
 ---
 
