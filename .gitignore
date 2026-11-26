@@ -13,3 +13,4 @@
 
 # Agent workspace junctions & runtime artifacts
 .superpowers/
+.worktrees/
