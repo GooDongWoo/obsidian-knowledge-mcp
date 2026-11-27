@@ -228,14 +228,22 @@ def test_daemon_default_port_is_28765():
     assert inspect.signature(create_stdio_proxy).parameters["daemon_url"].default == "http://127.0.0.1:28765/mcp"
 
 
-def test_cli_import_keeps_ml_out_of_client_process():
+def test_cli_import_keeps_ml_and_mcp_out_of_client_process():
     import subprocess
     import sys
 
     subprocess.run(
-        [sys.executable, "-c", "import sys, knowledge_mcp.cli; "
-         "assert not {'torch', 'onnxruntime', 'fastembed', 'sentence_transformers'} & sys.modules.keys()"],
-        check=True, timeout=30,
+        [
+            sys.executable,
+            "-c",
+            "import sys, knowledge_mcp.cli, knowledge_mcp.daemon; "
+            "heavy = {'torch', 'onnxruntime', 'fastembed', 'sentence_transformers', "
+            "'fastmcp', 'mcp', 'pydantic', 'starlette', 'httpx2'}; "
+            "loaded = heavy & sys.modules.keys(); "
+            "assert not loaded, f'Unexpected heavy imports: {sorted(loaded)}'",
+        ],
+        check=True,
+        timeout=30,
     )
 
 
