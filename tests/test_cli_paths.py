@@ -253,3 +253,128 @@ def test_readme_contains_external_project_and_vault_paths():
     assert "KNOWLEDGE_PROJECT_ROOT" in text
     assert "KNOWLEDGE_VAULT_ROOT" in text
     assert ".knowledge" in text
+
+
+def test_cli_find_parses_multiword_query_and_csv_filters(monkeypatch, capsys):
+    import json
+    from knowledge_mcp import cli
+
+    captured = {}
+
+    def unexpected_from_env(_):
+        raise AssertionError("Settings.from_env should not be called when daemon is running")
+
+    def fake_find(host, port, payload, **kwargs):
+        captured["host"] = host
+        captured["port"] = port
+        captured["payload"] = payload
+        captured["kwargs"] = kwargs
+        return {
+            "result": [
+                {
+                    "point_id": "p1",
+                    "document": "본문",
+                    "source_path": "note.md",
+                    "heading_path": ["헤딩"],
+                    "start_line": 1,
+                    "end_line": 3,
+                    "score": 0.88,
+                    "rerank_requested": False,
+                    "rerank_applied": False,
+                    "rerank_error": None,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(cli.Settings, "from_env", unexpected_from_env)
+    monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
+
+    code = cli.main([
+        "find", "CUDA", "최적화",
+        "-n", "5",
+        "-t", "diary,experience",
+        "-t", "award",
+        "-f", "md,txt",
+        "--created-from", "2025-01-01",
+        "--created-to", "2025-12-31",
+        "--modified-from", "2025-02-01",
+        "--modified-to", "2025-11-30",
+        "--include-private",
+        "--no-rerank",
+        "--no-auto-start",
+        "--no-wait",
+        "--port", "29999",
+    ])
+    assert code == 0
+    assert captured["host"] == "127.0.0.1"
+    assert captured["port"] == 29999
+    assert captured["payload"] == {
+        "query": "CUDA 최적화",
+        "limit": 5,
+        "document_type": ["diary", "experience", "award"],
+        "file_type": ["md", "txt"],
+        "created_from": "2025-01-01",
+        "created_to": "2025-12-31",
+        "modified_from": "2025-02-01",
+        "modified_to": "2025-11-30",
+        "include_private": True,
+        "rerank": False,
+    }
+    assert captured["kwargs"]["auto_start"] is False
+    assert captured["kwargs"]["wait"] is False
+    parsed_stdout = json.loads(capsys.readouterr().out)
+    assert parsed_stdout["result"][0]["source_path"] == "note.md"
+
+
+def test_cli_find_text_mode_and_error_exit_codes(monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.daemon_client import DaemonNotRunningError, DaemonNotReadyError, DaemonTimeoutError
+
+    monkeypatch.setattr(
+        "knowledge_mcp.daemon_client.find_via_daemon",
+        lambda *a, **kw: {"result": []},
+    )
+    assert cli.main(["find", "없음", "--text"]) == 0
+    assert capsys.readouterr().out.strip() == "No results found."
+
+    for exc, expected_code in (
+        (DaemonNotRunningError("not running"), 2),
+        (DaemonNotReadyError("indexing"), 3),
+        (DaemonTimeoutError("timed out"), 4),
+    ):
+        monkeypatch.setattr(
+            "knowledge_mcp.daemon_client.find_via_daemon",
+            lambda *a, _exc=exc, **kw: (_ for _ in ()).throw(_exc),
+        )
+        assert cli.main(["find", "질의"]) == expected_code
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert str(exc) in out.err
+
+
+def test_cli_status_and_sync_commands(monkeypatch, capsys):
+    import json
+    from knowledge_mcp import cli
+
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: (_ for _ in ()).throw(AssertionError("unexpected from_env")))
+    monkeypatch.setattr(
+        "knowledge_mcp.daemon_client.status_via_daemon",
+        lambda host, port, timeout: {"state": "ready", "phase": "idle", "collection": "c1", "point_count": 10, "status": "completed"},
+    )
+    assert cli.main(["status"]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+
+    assert cli.main(["status", "--text"]) == 0
+    assert "state: ready" in capsys.readouterr().out
+
+    sync_captured = {}
+
+    def fake_sync(host, port, **kwargs):
+        sync_captured.update(kwargs)
+        return {"m1": {"status": "partial", "added": 0, "changed": 0, "deleted": 0, "unchanged": 1, "skipped": 0, "failed": 1, "error_codes": ["parse_failed"]}}
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.sync_via_daemon", fake_sync)
+    assert cli.main(["sync", "--rebuild", "--force-full-hash"]) == 1
+    assert sync_captured["rebuild"] is True
+    assert sync_captured["force_full_hash"] is True
+    assert json.loads(capsys.readouterr().out)["m1"]["failed"] == 1
