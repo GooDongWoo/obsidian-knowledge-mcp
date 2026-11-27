@@ -30,6 +30,15 @@ def _error(code: str, message: str, status_code: int) -> JSONResponse:
     return JSONResponse({"code": code, "error": message}, status_code=status_code)
 
 
+def _unavailable_response(runtime: Any, application: Any) -> JSONResponse:
+    state = runtime.status.get("state")
+    if state == "indexing":
+        return _error("daemon_indexing", "Index is indexing; retry shortly.", 503)
+    if state == "starting" and not runtime.stopping:
+        return _error("daemon_starting", "Server is starting; retry shortly.", 503)
+    return _error("daemon_unavailable", "Initialization failed or server is stopping; inspect knowledge-index-status.", 503)
+
+
 async def _parse_json_object(request, *, allow_empty: bool = False) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     raw = await request.body()
     if allow_empty and not raw.strip():
@@ -61,12 +70,8 @@ def register_http_api(application: Any, runtime: Any) -> None:
             return _error("invalid_request", f"Unsupported search field(s): {', '.join(sorted(extra))}.", 400)
 
         state = runtime.status.get("state")
-        if state == "indexing":
-            return _error("daemon_indexing", "Index is indexing; retry shortly.", 503)
-        if runtime.stopping or application.store is None:
-            if state == "starting" and not runtime.stopping:
-                return _error("daemon_starting", "Server is starting; retry shortly.", 503)
-            return _error("daemon_unavailable", "Initialization failed or server is stopping; inspect knowledge-index-status.", 503)
+        if state == "indexing" or runtime.stopping or application.store is None:
+            return _unavailable_response(runtime, application)
 
         if "query" not in payload:
             return _error("validation_error", "Field 'query' is required.", 422)
@@ -76,12 +81,7 @@ def register_http_api(application: Any, runtime: Any) -> None:
         except ValidationError:
             return _error("validation_error", "Invalid search parameters.", 422)
         except ToolError:
-            current_state = runtime.status.get("state")
-            if current_state == "indexing":
-                return _error("daemon_indexing", "Index is indexing; retry shortly.", 503)
-            if current_state == "starting" and not runtime.stopping:
-                return _error("daemon_starting", "Server is starting; retry shortly.", 503)
-            return _error("daemon_unavailable", "Initialization failed or server is stopping; inspect knowledge-index-status.", 503)
+            return _unavailable_response(runtime, application)
         except Exception:
             return _error("search_failed", "Search failed; inspect knowledge-index-status.", 500)
 

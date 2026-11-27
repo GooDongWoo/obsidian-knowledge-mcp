@@ -1,7 +1,6 @@
 """Real HTTP wire tests for the daemon JSON REST API (/api/*)."""
 
 import asyncio
-import json
 import sqlite3
 import threading
 
@@ -140,6 +139,7 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
             empty_sync = await http.post(f"{base}/api/sync")
             assert empty_sync.status_code == 200
             assert empty_sync.json()[settings.dense_model]["added"] == 1
+            assert empty_sync.json()[settings.dense_model]["status"] == "completed"
 
             flag_sync = await http.post(f"{base}/api/sync", json={"force_full_hash": True})
             assert flag_sync.status_code == 200
@@ -377,3 +377,37 @@ async def test_api_concurrent_sync_serializes_and_daemon_log_stays_private(tmp_p
     log_text = "".join(p.read_text(encoding="utf-8") for p in settings.runtime_dir.glob("daemon.log*"))
     assert "민감검색어_secret" not in log_text
     assert "note.md" not in log_text
+
+
+@pytest.mark.anyio
+async def test_api_sync_internal_error_returns_500_without_leaking_payload(tmp_path, monkeypatch):
+    settings = _daemon_settings(tmp_path)
+    calls = 0
+
+    class FailingOnSecondSyncIndexer:
+        async def sync(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return IndexRunSummary(unchanged=1)
+            raise RuntimeError("sensitive-sync-secret-path")
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (FakeStore(), OperationLog(selected.runtime_dir), {selected.dense_model: FailingOnSecondSyncIndexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    async with serve_http(application.mcp) as mcp_url:
+        base = _api_base(mcp_url)
+        async with httpx2.AsyncClient() as http:
+            with anyio.fail_after(3):
+                while (await http.get(f"{base}/api/status")).json()["state"] != "ready":
+                    await anyio.sleep(0.01)
+
+            sync_resp = await http.post(f"{base}/api/sync", json={})
+            assert sync_resp.status_code == 500
+            assert sync_resp.json()["code"] == "sync_failed"
+            assert "sensitive" not in sync_resp.text

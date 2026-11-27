@@ -116,10 +116,16 @@ def get_daemon_pid(runtime_dir: Path) -> int | None:
     return None
 
 
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
 def is_daemon_running(port: int = DEFAULT_DAEMON_PORT, host: str = DEFAULT_DAEMON_HOST) -> bool:
     """Check HTTP liveness, independently of model/index readiness."""
+    url = f"http://{host}:{port}/health"
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=1.0) as response:
+        opener = urllib.request.urlopen if urllib.request.urlopen is not _STDLIB_URLOPEN else _LOCAL_OPENER.open
+        with opener(url, timeout=1.0) as response:
             return response.status == 200
     except Exception:
         return False
@@ -385,7 +391,7 @@ class _DaemonRuntime:
                                 await run_blocking(indexer.manifest.clear)
                         summaries = {model: await indexer.sync(assume_locked=True, force_full_hash=force_full_hash)
                                      for model, indexer in self.application.indexers.items()}
-                    result = {model: asdict(summary) for model, summary in summaries.items()}
+                    result = {model: {**asdict(summary), "status": summary.status} for model, summary in summaries.items()}
                     self.application.index_snapshot = await self.application.read_index_status()
                     error = next((code for summary in summaries.values() for code in summary.error_codes), None)
                     failed = any(summary.failed for summary in summaries.values())

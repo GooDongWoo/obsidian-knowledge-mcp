@@ -197,7 +197,10 @@ def main(argv: list[str] | None = None) -> int:
             daemon_client.configure_console_utf8()
 
             def _launch_daemon() -> int:
-                return start_daemon_process(Settings.from_env(client_name), port=port, host=host)
+                try:
+                    return start_daemon_process(Settings.from_env(client_name), port=port, host=host)
+                except TimeoutError as exc:
+                    raise daemon_client.DaemonTimeoutError(str(exc), code="startup_timeout") from None
 
             if command == "find":
                 payload: dict[str, object] = {
