@@ -235,6 +235,7 @@ def find_via_daemon(
         except DaemonNotReadyError as exc:
             if exc.code in {"daemon_starting", "daemon_indexing"} and wait and time.monotonic() < deadline:
                 auto_start = False
+                time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
                 continue
             raise
 
@@ -292,13 +293,20 @@ def sync_via_daemon(
     )
 
 
+def _effective_sync_status(summary: dict[str, Any]) -> str:
+    raw = summary.get("status")
+    if isinstance(raw, str) and raw:
+        return raw
+    return "partial" if summary.get("failed", 0) > 0 else "completed"
+
+
 def sync_succeeded(payload: dict[str, Any]) -> bool:
     if not payload:
         return False
     for summary in payload.values():
         if not isinstance(summary, dict):
             return False
-        if summary.get("failed", 0) > 0 or summary.get("status") != "completed":
+        if summary.get("failed", 0) > 0 or _effective_sync_status(summary) != "completed":
             return False
     return True
 
@@ -335,7 +343,8 @@ def format_find_text(payload: dict[str, Any]) -> str:
             location = source
 
         headings = " > ".join(item.get("heading_path") or [])
-        score = item.get("score", 0.0)
+        score = item.get("score")
+        score = 0.0 if score is None else score
         header = f"[{index}] score={score:.4f} | {location}"
         if headings:
             header += f" | {headings}"
@@ -401,8 +410,9 @@ def format_sync_text(payload: dict[str, Any]) -> str:
             continue
         errors = summary.get("error_codes") or []
         suffix = f" | errors={','.join(errors)}" if errors else ""
+        status = _effective_sync_status(summary)
         lines.append(
-            f"{model_name}: status={summary.get('status')} "
+            f"{model_name}: status={status} "
             f"(added={summary.get('added', 0)}, changed={summary.get('changed', 0)}, "
             f"deleted={summary.get('deleted', 0)}, unchanged={summary.get('unchanged', 0)}, "
             f"skipped={summary.get('skipped', 0)}, failed={summary.get('failed', 0)}){suffix}"

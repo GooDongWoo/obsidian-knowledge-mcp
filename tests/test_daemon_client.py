@@ -4,6 +4,7 @@ import io
 import json
 import subprocess
 import sys
+import urllib.error
 
 import anyio
 import pytest
@@ -19,6 +20,8 @@ from knowledge_mcp.daemon_client import (
     DaemonNotReadyError,
     DaemonNotRunningError,
     DaemonTimeoutError,
+    _http_json,
+    configure_console_utf8,
     find_via_daemon,
     format_find_text,
     format_json,
@@ -122,6 +125,7 @@ def test_find_no_wait_fails_fast_when_indexing(monkeypatch):
 def test_find_retries_once_on_503_indexing_race_when_waiting(monkeypatch):
     health_calls = iter([{"status": "ready"}, {"status": "indexing"}, {"status": "ready"}])
     http_attempts = 0
+    sleeps = []
     stderr = io.StringIO()
 
     def fake_http(*args, **kwargs):
@@ -133,6 +137,7 @@ def test_find_retries_once_on_503_indexing_race_when_waiting(monkeypatch):
 
     monkeypatch.setattr("knowledge_mcp.daemon_client.get_health", lambda *a, **kw: next(health_calls))
     monkeypatch.setattr("knowledge_mcp.daemon_client._http_json", fake_http)
+    monkeypatch.setattr("knowledge_mcp.daemon_client.time.sleep", lambda s: sleeps.append(s))
 
     result = find_via_daemon(
         "127.0.0.1",
@@ -144,6 +149,7 @@ def test_find_retries_once_on_503_indexing_race_when_waiting(monkeypatch):
         poll_interval=0.001,
     )
     assert http_attempts == 2
+    assert len(sleeps) >= 2
     assert result == {"result": [{"point_id": "after-race"}]}
 
 
@@ -175,7 +181,81 @@ def test_sync_timeout_never_retries_and_returns_exit_4(monkeypatch):
 def test_sync_succeeded_checks_all_models():
     assert sync_succeeded({"m1": {"status": "completed", "failed": 0}}) is True
     assert sync_succeeded({"m1": {"status": "partial", "failed": 1}}) is False
+    assert sync_succeeded({"m1": {"status": "partial", "failed": 0}}) is False
     assert sync_succeeded({"m1": {"status": "completed", "failed": 0}, "m2": {"status": "partial", "failed": 0}}) is False
+
+
+def test_sync_status_fallback_when_status_missing():
+    completed_legacy = {"m1": {"added": 1, "failed": 0}}
+    partial_legacy = {"m1": {"added": 0, "failed": 1}}
+    assert sync_succeeded(completed_legacy) is True
+    assert sync_succeeded(partial_legacy) is False
+    assert "status=completed" in format_sync_text(completed_legacy)
+    assert "status=partial" in format_sync_text(partial_legacy)
+    assert sync_succeeded({"m1": {"status": "partial", "failed": 0}}) is False
+
+
+def test_http_json_error_mapping(monkeypatch):
+    def _raise_http(code: int, body: dict[str, str]):
+        def opener(*args, **kwargs):
+            raise urllib.error.HTTPError(
+                url="http://127.0.0.1:28765/api/find",
+                code=code,
+                msg="err",
+                hdrs=None,
+                fp=io.BytesIO(json.dumps(body).encode("utf-8")),
+            )
+
+        monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", opener)
+
+    for status_code, expected_code in ((400, "invalid_request"), (422, "validation_error"), (500, "search_failed")):
+        _raise_http(status_code, {"code": expected_code, "error": f"bad {status_code}"})
+        with pytest.raises(DaemonApiError) as exc:
+            _http_json("POST", "127.0.0.1", 28765, "/api/find", payload={"query": "q"}, timeout=1.0)
+        assert exc.value.exit_code == EXIT_ERROR
+        assert exc.value.code == expected_code
+        assert f"bad {status_code}" in str(exc.value)
+
+    _raise_http(503, {"code": "daemon_indexing", "error": "busy"})
+    with pytest.raises(DaemonNotReadyError) as exc:
+        _http_json("POST", "127.0.0.1", 28765, "/api/find", payload={"query": "q"}, timeout=1.0)
+    assert exc.value.exit_code == EXIT_DAEMON_NOT_READY
+    assert exc.value.code == "daemon_indexing"
+
+    def raise_refused(*args, **kwargs):
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_refused)
+    with pytest.raises(DaemonNotRunningError) as exc:
+        _http_json("GET", "127.0.0.1", 28765, "/api/status", timeout=1.0)
+    assert exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
+
+    def raise_timeout(*args, **kwargs):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_timeout)
+    with pytest.raises(DaemonTimeoutError) as exc:
+        _http_json("GET", "127.0.0.1", 28765, "/api/status", timeout=1.0)
+    assert exc.value.exit_code == EXIT_TIMEOUT
+
+
+def test_configure_console_utf8_reconfigures_and_tolerates_plain_streams(monkeypatch):
+    calls = []
+
+    class ReconfigurableStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def reconfigure(self, **kwargs):
+            calls.append((self.name, kwargs))
+
+    class PlainStream:
+        pass
+
+    monkeypatch.setattr(sys, "stdout", ReconfigurableStream("stdout"))
+    monkeypatch.setattr(sys, "stderr", PlainStream())
+    configure_console_utf8()
+    assert calls == [("stdout", {"encoding": "utf-8", "errors": "replace"})]
 
 
 def test_text_and_json_formatters_preserve_korean_and_pointers():
@@ -211,6 +291,7 @@ def test_text_and_json_formatters_preserve_korean_and_pointers():
     assert "related_links: L80-L85" in text
     assert "CUDA 공유 메모리 최적화 사례" in text
     assert format_find_text({"result": []}) == "No results found."
+    assert "score=0.0000" in format_find_text({"result": [{"source_path": "a.md", "score": None, "document": "x"}]})
 
     status_text = format_status_text({
         "state": "ready",
@@ -288,3 +369,12 @@ async def test_client_roundtrip_against_real_http_daemon(tmp_path, monkeypatch):
 
         synced = await anyio.to_thread.run_sync(lambda: sync_via_daemon(host, port))
         assert synced[settings.dense_model]["unchanged"] == 3
+        assert synced[settings.dense_model]["status"] == "completed"
+        assert sync_succeeded(synced) is True
+        assert "status=completed" in format_sync_text(synced)
+
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("NO_PROXY", "")
+        assert await anyio.to_thread.run_sync(lambda: daemon.is_daemon_running(port=port, host=host)) is True
+        proxied_status = await anyio.to_thread.run_sync(lambda: status_via_daemon(host, port))
+        assert proxied_status["state"] == "ready"

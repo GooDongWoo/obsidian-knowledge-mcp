@@ -378,3 +378,82 @@ def test_cli_status_and_sync_commands(monkeypatch, capsys):
     assert sync_captured["rebuild"] is True
     assert sync_captured["force_full_hash"] is True
     assert json.loads(capsys.readouterr().out)["m1"]["failed"] == 1
+
+    completed_payload = {
+        "m1": {
+            "status": "completed",
+            "added": 1,
+            "changed": 0,
+            "deleted": 0,
+            "unchanged": 2,
+            "skipped": 0,
+            "failed": 0,
+            "error_codes": [],
+        }
+    }
+    monkeypatch.setattr("knowledge_mcp.daemon_client.sync_via_daemon", lambda *a, **kw: completed_payload)
+    assert cli.main(["sync"]) == 0
+    assert json.loads(capsys.readouterr().out) == completed_payload
+    assert cli.main(["sync", "--text"]) == 0
+    assert "status=completed" in capsys.readouterr().out
+
+
+def test_cli_find_option_forwarding_and_autostart_timeout(tmp_path, monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.config import Settings
+
+    captured = {}
+
+    def fake_find(host, port, payload, **kwargs):
+        captured["host"] = host
+        captured["port"] = port
+        captured["payload"] = payload
+        captured["kwargs"] = kwargs
+        return {"result": []}
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
+    code = cli.main([
+        "find", "테스트",
+        "--embedding-model", "dragonkue/BGE-m3-ko",
+        "--host", "127.0.0.2",
+        "--port", "29876",
+        "--timeout", "12.5",
+        "--wait-timeout", "45.0",
+    ])
+    assert code == 0
+    capsys.readouterr()
+    assert captured["host"] == "127.0.0.2"
+    assert captured["port"] == 29876
+    assert captured["payload"]["embedding_model"] == "dragonkue/BGE-m3-ko"
+    assert captured["kwargs"]["timeout"] == 12.5
+    assert captured["kwargs"]["wait_timeout"] == 45.0
+
+    # Exercise _launch_daemon forwarding Settings.from_env(client) and translating TimeoutError -> exit 4
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+    env_clients = []
+    start_calls = []
+
+    monkeypatch.setattr(cli.Settings, "from_env", lambda client: env_clients.append(client) or settings)
+
+    def fake_start(selected, *, port, host):
+        start_calls.append((selected, port, host))
+        return 4321
+
+    monkeypatch.setattr(cli, "start_daemon_process", fake_start)
+    assert captured["kwargs"]["start_daemon"]() == 4321
+    assert env_clients == ["codex"]
+    assert start_calls == [(settings, 29876, "127.0.0.2")]
+
+    def fake_find_calls_start(host, port, payload, **kwargs):
+        return kwargs["start_daemon"]()
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find_calls_start)
+    monkeypatch.setattr(
+        cli,
+        "start_daemon_process",
+        lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("daemon startup timed out")),
+    )
+    assert cli.main(["find", "질의", "--client", "claude-code"]) == 4
+    err = capsys.readouterr().err
+    assert "timed out" in err
+    assert env_clients[-1] == "claude-code"
