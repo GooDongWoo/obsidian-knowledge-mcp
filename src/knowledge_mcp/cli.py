@@ -69,6 +69,13 @@ def _dependencies(settings: Settings, *, existing_index_only: bool = False):
     return MultiModelStore(stores, LocalReranker(settings=settings)), log, indexers
 
 
+def _split_csv_values(values: list[str] | None) -> list[str] | None:
+    if not values:
+        return None
+    parsed = [part.strip() for item in values for part in item.split(",") if part.strip()]
+    return parsed or None
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knowledge-mcp")
     subparsers = parser.add_subparsers(dest="command")
@@ -78,6 +85,48 @@ def _parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
     serve_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
     serve_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+
+    # find command
+    find_parser = subparsers.add_parser("find", help="Search the Vault via the running daemon")
+    find_parser.add_argument("query", nargs="+", help="Search query text")
+    find_parser.add_argument("-n", "--limit", type=int, default=8, help="Max results (1-20)")
+    find_parser.add_argument("-t", "--document-type", action="append", help="Filter by document_type (repeatable or comma-separated)")
+    find_parser.add_argument("-f", "--file-type", action="append", help="Filter by file_type (md, txt, pdf; repeatable or comma-separated)")
+    find_parser.add_argument("--created-from", default=None, help="Filter created date from (YYYY-MM-DD)")
+    find_parser.add_argument("--created-to", default=None, help="Filter created date to (YYYY-MM-DD)")
+    find_parser.add_argument("--modified-from", default=None, help="Filter modified date from (YYYY-MM-DD)")
+    find_parser.add_argument("--modified-to", default=None, help="Filter modified date to (YYYY-MM-DD)")
+    find_parser.add_argument("--include-private", action="store_true", help="Include security: private documents")
+    find_parser.add_argument("--no-rerank", action="store_true", help="Disable cross-encoder reranking")
+    find_parser.add_argument("--embedding-model", default=None, help="Explicit embedding model name")
+    find_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
+    find_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
+    find_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    find_parser.add_argument("--timeout", type=float, default=30.0, help="HTTP request timeout in seconds")
+    find_parser.add_argument("--wait-timeout", type=float, default=120.0, help="Daemon readiness wait timeout in seconds")
+    find_parser.add_argument("--no-auto-start", action="store_true", help="Fail instead of starting a stopped daemon")
+    find_parser.add_argument("--no-wait", action="store_true", help="Fail immediately if daemon is starting or indexing")
+    find_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
+
+    # status command
+    status_parser = subparsers.add_parser("status", help="Inspect daemon and index status")
+    status_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
+    status_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
+    status_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    status_parser.add_argument("--timeout", type=float, default=5.0, help="HTTP request timeout in seconds")
+
+    # sync command
+    sync_parser = subparsers.add_parser("sync", help="Trigger incremental sync via the running daemon")
+    sync_parser.add_argument("--rebuild", action="store_true", help="Delete collection and rebuild index from scratch")
+    sync_parser.add_argument("--force-full-hash", action="store_true", help="Read and hash every source even when file stats match")
+    sync_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
+    sync_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
+    sync_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    sync_parser.add_argument("--timeout", type=float, default=300.0, help="HTTP request timeout in seconds")
+    sync_parser.add_argument("--wait-timeout", type=float, default=120.0, help="Daemon readiness wait timeout in seconds")
+    sync_parser.add_argument("--no-auto-start", action="store_true", help="Fail instead of starting a stopped daemon")
+    sync_parser.add_argument("--no-wait", action="store_true", help="Fail immediately if daemon is still starting")
+    sync_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
 
     # daemon command
     daemon_parser = subparsers.add_parser("daemon", help="Manage background knowledge-mcp daemon")
@@ -135,15 +184,73 @@ async def _backfill_embedding_text(settings: Settings, *, apply: bool) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import daemon_client
+
     args = _parser().parse_args(argv)
     command = args.command or "serve"
     client_name = getattr(args, "client", "codex")
-    settings = Settings.from_env(client_name)
-
     host = getattr(args, "host", DEFAULT_DAEMON_HOST)
     port = getattr(args, "port", DEFAULT_DAEMON_PORT)
 
     try:
+        if command in {"find", "status", "sync"}:
+            daemon_client.configure_console_utf8()
+
+            def _launch_daemon() -> int:
+                return start_daemon_process(Settings.from_env(client_name), port=port, host=host)
+
+            if command == "find":
+                payload: dict[str, object] = {
+                    "query": " ".join(args.query),
+                    "limit": args.limit,
+                    "include_private": args.include_private,
+                    "rerank": not args.no_rerank,
+                }
+                document_type = _split_csv_values(args.document_type)
+                if document_type is not None:
+                    payload["document_type"] = document_type
+                file_type = _split_csv_values(args.file_type)
+                if file_type is not None:
+                    payload["file_type"] = file_type
+                for field in ("created_from", "created_to", "modified_from", "modified_to", "embedding_model"):
+                    value = getattr(args, field)
+                    if value is not None:
+                        payload[field] = value
+
+                result = daemon_client.find_via_daemon(
+                    host,
+                    port,
+                    payload,
+                    timeout=args.timeout,
+                    wait_timeout=args.wait_timeout,
+                    auto_start=not args.no_auto_start,
+                    wait=not args.no_wait,
+                    start_daemon=_launch_daemon,
+                )
+                print(daemon_client.format_find_text(result) if args.text else daemon_client.format_json(result))
+                return daemon_client.EXIT_OK
+
+            if command == "status":
+                result = daemon_client.status_via_daemon(host, port, timeout=args.timeout)
+                print(daemon_client.format_status_text(result) if args.text else daemon_client.format_json(result))
+                return daemon_client.EXIT_OK
+
+            result = daemon_client.sync_via_daemon(
+                host,
+                port,
+                rebuild=args.rebuild,
+                force_full_hash=args.force_full_hash,
+                timeout=args.timeout,
+                wait_timeout=args.wait_timeout,
+                auto_start=not args.no_auto_start,
+                wait=not args.no_wait,
+                start_daemon=_launch_daemon,
+            )
+            print(daemon_client.format_sync_text(result) if args.text else daemon_client.format_json(result))
+            return daemon_client.EXIT_OK if daemon_client.sync_succeeded(result) else daemon_client.EXIT_ERROR
+
+        settings = Settings.from_env(client_name)
+
         if command == "daemon":
             action = getattr(args, "daemon_action", None) or "status"
             if action == "start":
@@ -216,6 +323,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if asyncio.run(sync_all(rebuild=command == "rebuild")) else 1
 
         return 0
+    except daemon_client.DaemonClientError as exc:
+        print(f"knowledge-mcp: {exc}", file=sys.stderr)
+        return exc.exit_code
     except Exception as exc:
         print(f"knowledge-mcp: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
