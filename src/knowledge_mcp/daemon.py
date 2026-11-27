@@ -18,8 +18,13 @@ from typing import Any
 import urllib.request
 
 from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, Settings
-from .server import create_application
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
+
+
+def create_application(*args, **kwargs):
+    from .server import create_application as _create_application
+
+    return _create_application(*args, **kwargs)
 
 
 _EVENT_CODES = {"runtime_message", "runtime_stdout", "runtime_stderr", "daemon_starting", "daemon_failed"}
@@ -435,6 +440,8 @@ class _DaemonRuntime:
 
 def create_daemon_application(settings: Settings):
     """Register tools/health without touching Qdrant, models or the state DB."""
+    from .http_api import register_http_api
+
     runtime = _DaemonRuntime(settings)
     application = create_application(settings, lifespan=runtime.lifespan)
     runtime.application = application
@@ -450,4 +457,5 @@ def create_daemon_application(settings: Settings):
 
         return JSONResponse({"status": runtime.status["state"], "pid": os.getpid()})
 
+    register_http_api(application, runtime)
     return application
