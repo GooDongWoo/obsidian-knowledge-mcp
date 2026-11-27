@@ -9,17 +9,22 @@ Use when finding existing knowledge or experiences in the Vault, or determining 
 
 ## 1. Tool Invocation Architecture and Client-Specific Protocols
 
-The invocation method for `obsidian_knowledge` MCP tools may differ depending on the AI client being used:
+The invocation method for `obsidian_knowledge` tools depends on the AI client and environment:
 
-- **Claude Code / OpenAI Codex (Native Bindings)**:
-  - MCP tools are directly exposed in the callable function list (`qdrant-find`, `knowledge-index-status`, etc.).
-  - In this case, invoke them **directly as native functions** without meta-tools.
-- **Antigravity (Lazy Loading / Lazy MCP)**:
-  - Tools are lazily loaded and not directly visible in the function declaration list to conserve tokens.
-  - Invoke them via the meta-tool `call_mcp_tool(ServerName="obsidian_knowledge", ToolName="...", Arguments={...})`.
+- **Prefer MCP when `obsidian_knowledge` is registered**:
+  - **Claude Code / OpenAI Codex (Native Bindings)**:
+    - MCP tools are directly exposed in the callable function list (`qdrant-find`, `knowledge-index-status`, `knowledge-index-sync`).
+    - Invoke them **directly as native functions** without meta-tools.
+  - **Antigravity (Lazy Loading / Lazy MCP)**:
+    - Tools are lazily loaded and not directly visible in the function declaration list to conserve tokens.
+    - Invoke them via `call_mcp_tool(ServerName="obsidian_knowledge", ToolName="...", Arguments={...})`.
+- **CLI Direct Mode (No-MCP / Corporate Policy Environments)**:
+  - When `obsidian_knowledge` MCP is not registered or is restricted by corporate policy, invoke `knowledge-mcp find`, `knowledge-mcp status`, and `knowledge-mcp sync` directly via shell (`knowledge-mcp` / `.venv\Scripts\knowledge-mcp.exe`) instead of falling back to plain grep or PowerShell keyword search.
+  - Default `stdout` returns MCP-parity JSON (`{"result": [...]}` for `find`), while daemon startup/readiness progress and errors go to `stderr`. An already-running daemon (`127.0.0.1:28765`) requires no `KNOWLEDGE_VAULT_ROOT` env var in the caller shell.
+  - Exit codes: `0` success, `1` general/validation/execution error or partial `sync` failure, `2` daemon not running, `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` readiness wait (`--wait-timeout`) or HTTP request (`--timeout`) timeout.
 - ⚠️ **No Early Fallback**:
-  - Do not mistakenly conclude "the tool does not exist" simply because it is not directly visible in the function list (such as in Antigravity environments) and bypass it with PowerShell/grep keyword search.
-  - Fall back to keyword search only when an actual execution error response is received during the tool call (e.g., daemon not running).
+  - Do not mistakenly conclude "the tool does not exist" simply because it is not directly visible in the function list (such as in Antigravity environments) or because MCP is unregistered, and bypass it with PowerShell/grep keyword search.
+  - Fall back to keyword search only when both MCP and `knowledge-mcp` CLI return an actual unrecoverable execution error (e.g., exit code `2` with `--no-auto-start` or daemon startup failure).
 
 ---
 
@@ -50,6 +55,12 @@ The invocation method for `obsidian_knowledge` MCP tools may differ depending on
     }
   )
   ```
+- **CLI Direct Mode (No-MCP / Shell Invocation)**:
+  ```powershell
+  knowledge-mcp find "<query for independent unit concept>" --limit 8
+  # Optional filters: -t diary,experience -f md --created-from YYYY-MM-DD --include-private --no-rerank --text
+  ```
+  - Default `stdout` is MCP-parity JSON (`{"result": [...]}`), sharing the exact same schema, `limit <= 20`, and `include_private=false` constraints as `qdrant-find`. Exit codes: `0` success, `1` validation/execution error, `2` daemon not running (`--no-auto-start`), `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` timeout.
 
 #### Parameter Constraints
 - `query` (string, required): Search query string (minimum 1 character excluding whitespace).
@@ -105,6 +116,11 @@ Call to check index health before searching, or to verify reflection after synch
     Arguments={}
   )
   ```
+- **CLI Direct Mode (No-MCP / Shell Invocation)**:
+  ```powershell
+  knowledge-mcp status
+  ```
+  - Never auto-starts a stopped daemon (returns exit code `2` if stopped). Default `stdout` is the exact `knowledge-index-status` JSON payload (add `--text` for human-readable summary).
 
 - Return Status:
   - `status`: `"completed"` (normal), `"partial"` (some documents failed parsing or were unextracted), `"failed"` (error).
@@ -130,11 +146,17 @@ Call when the user explicitly requests synchronization or when updating the inde
     }
   )
   ```
+- **CLI Direct Mode (No-MCP / Shell Invocation)**:
+  ```powershell
+  knowledge-mcp sync
+  # Add --force-full-hash if needed; never pass --rebuild without explicit user approval
+  ```
+  - Default `stdout` is the per-model `IndexRunSummary` JSON. Exit code `0` means all models completed with `failed == 0`; exit code `1` indicates error or partial sync failure; exit code `4` indicates timeout (`--timeout` default `300`s).
 
-- ⚠️ **Handling the 15-Second Proxy Timeout**:
-  - The timeout for the FastMCP stdio proxy is 15 seconds. If an indexing operation takes longer, a timeout message may be returned, but synchronization may still be progressing in the background daemon.
-  - Even if a timeout occurs, do not immediately assume failure or re-invoke synchronization; instead, **call `knowledge-index-status` to check the status**.
-  - `rebuild: true` deletes the entire index and reconstructs it from scratch, so never execute it without explicit user approval.
+- ⚠️ **Handling Proxy / CLI Timeouts (`no-retry-on-sync-timeout`)**:
+  - The timeout for the FastMCP stdio proxy is 15 seconds (and `knowledge-mcp sync --timeout` defaults to 300s). If a timeout occurs, synchronization may still be progressing in the background daemon.
+  - **Never automatically retry or resend `sync` / `knowledge-index-sync` after a timeout**; instead, **call `knowledge-index-status` or `knowledge-mcp status` to inspect actual progress**.
+  - `rebuild: true` / `--rebuild` deletes the entire index and reconstructs it from scratch, so never execute it without explicit user approval.
 
 ---
 
@@ -145,7 +167,7 @@ Call when the user explicitly requests synchronization or when updating the inde
    - Decompose into independent unit knowledge—such as project names, problems/symptoms, technical elements, design decisions, and verification methods—and query each separately.
    - However, do not artificially over-fragment a single concept.
 2. **Tool Invocation**:
-   - Call `qdrant-find` via `call_mcp_tool` (or native function where applicable).
+   - Call `qdrant-find` via native function or `call_mcp_tool` when MCP is registered, or run `knowledge-mcp find "<query>" --limit 8` in CLI Direct Mode when MCP is unavailable/restricted.
    - Complement queries with keywords/synonyms if necessary.
 3. **Source Cross-Verification**:
    - Run `view_file` based on the returned `source_path` and `start_line`~`end_line` to verify original context.
@@ -167,7 +189,7 @@ Verify the actual project name, user role, measurement evidence, and decision co
 
 ## 5. Common Misconceptions and Prevention Rules
 
-- ❌ Misjudging "tool missing" because `qdrant-find` is not in the tool declaration list and immediately falling back to text grep search (-> **Invoke via `call_mcp_tool`**)
-- ❌ Passing a value exceeding 20 to the `limit` parameter, causing a validation error (-> **Specify at most 20 or less**)
+- ❌ Misjudging "tool missing" because `qdrant-find` is not in the tool declaration list or MCP is unregistered, and immediately falling back to text grep search (-> **Invoke via `call_mcp_tool` or `knowledge-mcp find`**)
+- ❌ Passing a value exceeding 20 to the `limit` / `--limit` parameter, causing a validation error (-> **Specify at most 20 or less**)
 - ❌ Reading only the search chunk text and skipping verification of the source text (`source_path`)
-- ❌ Blindly calling `rebuild: true` when a 15-second timeout occurs
+- ❌ Blindly retrying `sync` or calling `rebuild: true` / `--rebuild` when a timeout occurs (-> **Check `knowledge-index-status` or `knowledge-mcp status` first**)

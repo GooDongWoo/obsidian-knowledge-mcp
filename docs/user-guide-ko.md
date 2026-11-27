@@ -10,16 +10,22 @@
 [ Obsidian Vault 원본 문서 ] (.md, .txt, .pdf)
          │
          ▼
-[ MCP 클라이언트 ] (Codex, Claude Code, Antigravity 등)
-         │  (stdio)
-         ▼
-[ Stdio Protocol Proxy ]  <-- 클라이언트마다 공식 FastMCP 프록시 실행
-         │  (Streamable HTTP: http://127.0.0.1:28765/mcp)
-         ▼
-[ Single HTTP Daemon (단일 백그라운드 프로세스, /health) ]
+┌──────────────────────────────────────────────────────────────────────────────────────┐
+│ [ MCP 클라이언트 ] (Codex, Claude Code, Antigravity)   [ CLI / AI 에이전트 셸 ]      │
+│          │  (stdio)                                            │  (직접 호출)        │
+│          ▼                                                     ▼                     │
+│ [ Stdio Protocol Proxy ]                               knowledge-mcp find|status|sync│
+│  (knowledge-mcp serve)                                         │ (stdlib urllib)     │
+│          │  (Streamable HTTP: /mcp)                            │ (JSON REST: /api/*) │
+└──────────┼─────────────────────────────────────────────────────┼─────────────────────┘
+           │                                                     │
+           └──────────────────────────┬──────────────────────────┘
+                                      ▼
+[ Single HTTP Daemon (127.0.0.1:28765, /health) ]
+   ├── HostOriginGuardMiddleware (Host 421 / 외부 Origin 403 — /mcp 및 /api/* 공통)
    ├── BGE-m3-ko 임베딩 (GPU / CUDA)
    ├── bge-reranker-v2-m3-ko 리랭커 (CUDA/CPU 워밍업)
-   └── FastMCP 도구 제공 (qdrant-find, knowledge-index-status, knowledge-index-sync)
+   └── 공유 도메인 코어 (/mcp 도구 & REST /api/find, /api/status, /api/sync)
          │
          ├──> [ 로컬 Qdrant 1.19.1 ] (127.0.0.1:26333, 26334)
          │       └── 벡터 임베딩, BM25 인덱스, 문서 청크 및 메타데이터
@@ -29,8 +35,8 @@
 ```
 
 - **로컬 Qdrant**: Windows 네이티브 1.19.1 바이너리를 사용합니다. 정상 실행 중인 로컬 서비스(HTTP 127.0.0.1:26333, gRPC 26334)도 감지하여 재사용합니다. 구 URL 입력 `http://127.0.0.1:6333`은 26333으로 정규화됩니다.
-- **단일 HTTP 데몬**: FastMCP `4.0.10`과 MCP SDK `2.2.0`을 사용하며, 무거운 딥러닝 모델(`BGE-m3-ko`, 리랭커)을 1벌만 메모리에 상주시킵니다.
-- **경량 Stdio protocol 프록시**: AI 에이전트(Codex 등)의 진입점으로, 무거운 ML 라이브러리를 로드하지 않습니다. 공식 FastMCP 프록시가 클라이언트의 protocol era를 그대로 반영하여 modern→modern, legacy→legacy로 연결합니다. 최신 `server/discover` 요청을 강제로 거절하거나 legacy로 강등시키지 않습니다.
+- **단일 HTTP 데몬**: FastMCP `4.0.10`과 MCP SDK `2.2.0`을 사용하며, 무거운 딥러닝 모델(`BGE-m3-ko`, 리랭커)을 1벌만 메모리에 상주시킵니다. `/mcp` Streamable HTTP와 경량 JSON REST API(`/api/find`, `/api/status`, `/api/sync`)를 동시에 서빙하며 `HostOriginGuardMiddleware`로 보호됩니다.
+- **경량 Stdio 프록시 & 직접 CLI**: AI 에이전트(Codex 등)는 `knowledge-mcp serve`로 MCP 연결을 사용할 수 있고, MCP 미등록 환경이나 터미널에서는 `knowledge-mcp find|status|sync`로 표준 라이브러리(`urllib`)만으로 데몬에 직접 질의할 수 있습니다. 두 경로 모두 무거운 ML 라이브러리를 로드하지 않습니다. 공식 FastMCP 프록시가 클라이언트의 protocol era를 그대로 반영하여 modern→modern, legacy→legacy로 연결합니다. 최신 `server/discover` 요청을 강제로 거절하거나 legacy로 강등시키지 않습니다.
 - **로컬 보안 원칙**: 외부 Qdrant Cloud나 상용 임베딩 API를 사용하지 않으며, 모든 임베딩과 검색은 PC 내부에서 처리됩니다.
 
 Streamable HTTP는 `/mcp` 하나에서 POST 요청과 JSON 또는 **요청별 SSE 응답**을 처리합니다. 이 SSE는 구 HTTP+SSE 전송의 지속 `/sse` 연결 및 별도 message endpoint와 다릅니다. MCP `2026-07-28` modern 요청은 discovery와 요청별 protocol metadata를 사용하며 `initialize`, protocol session ID, 별도 GET stream을 요구하지 않습니다. daemon 직접 HTTP 및 stdio proxy 모두 최신 protocol을 지원하고, 구 클라이언트는 SDK의 정상 initialize 기반 협상으로 같은 `/mcp` 데몬을 이용합니다.
@@ -181,6 +187,70 @@ MCP endpoint는 `http://127.0.0.1:28765/mcp`, 프로세스 health endpoint는 `h
 & $mcp serve --client codex
 ```
 - 기본적으로 **백그라운드 데몬이 켜져 있는지 확인하고, 없으면 자동 기동한 후 Stdio 프록시로 연결**됩니다.
+
+---
+
+### 3.4 데몬 연결형 CLI 직접 질의 (`find`, `status`, `sync`)
+
+MCP 서버를 등록할 수 없거나 사내 정책상 제한된 환경, 또는 터미널(PowerShell/CMD)에서 직접 검색·상태 확인·동기화를 실행할 때는 `knowledge-mcp find`, `status`, `sync`를 사용합니다. 내부적으로 `http://127.0.0.1:28765/api/*` JSON REST API를 호출하며 MCP 도구와 동일한 도메인 로직·필터·프라이버시 보장을 공유합니다.
+
+#### 기본 사용 예시 (PowerShell / CMD)
+
+```powershell
+# 1) 하이브리드 검색 (기본 stdout: MCP qdrant-find와 동일한 {"result": [...]} JSON)
+.\.venv\Scripts\knowledge-mcp.exe find "CUDA 최적화" -n 5 -t diary,experience
+
+# 2) 사람 친화적 텍스트 요약 출력 및 필터 조합
+.\.venv\Scripts\knowledge-mcp.exe find "메모리 병목" --text -t experience -f md --created-from 2026-01-01 --no-rerank
+
+# 3) 데몬/색인 상태 확인 (데몬이 꺼져 있어도 절대 자동 기동하지 않음)
+.\.venv\Scripts\knowledge-mcp.exe status
+.\.venv\Scripts\knowledge-mcp.exe status --text
+
+# 4) 증분 동기화 또는 전체 재색인 트리거
+.\.venv\Scripts\knowledge-mcp.exe sync
+.\.venv\Scripts\knowledge-mcp.exe sync --rebuild --force-full-hash --text
+```
+
+```cmd
+:: CMD에서도 실행 중인 데몬에 환경변수 없이 즉시 질의 가능
+C:\Path\To\obsidian-knowledge-mcp\.venv\Scripts\knowledge-mcp.exe find "프로젝트 회고" --text
+C:\Path\To\obsidian-knowledge-mcp\.venv\Scripts\knowledge-mcp.exe status --text
+```
+
+#### 출력 분리 및 주요 옵션
+
+- **스트림 및 인코딩**: `stdout`에는 데이터(기본 UTF-8 JSON `ensure_ascii=False, indent=2` 또는 `--text` 요약)만 출력하고, 데몬 기동·대기 안내와 오류 메시지는 항상 `stderr`로 분리합니다. Windows CP949 콘솔에서도 한글이 깨지지 않도록 `utf-8` 안전 출력을 적용합니다.
+- **`find` 필터 옵션**:
+  - `-n`, `--limit <1~20>` (기본 `8`)
+  - `-t`, `--document-type <값>`: 반복 지정(`-t diary -t award`) 및 쉼표 구분(`-t diary,experience`) 모두 지원
+  - `-f`, `--file-type <값>`: `md`, `txt`, `pdf` (반복 및 쉼표 구분 지원)
+  - `--created-from` / `--created-to`, `--modified-from` / `--modified-to` (`YYYY-MM-DD`)
+  - `--include-private` (비공개 문서 포함), `--no-rerank` (Cross-Encoder 비활성화), `--embedding-model <이름>`
+- **`sync` 옵션**: `--rebuild` (컬렉션 삭제 후 재색인), `--force-full-hash` (stat 일치 파일도 해시 재계산)
+- **연결·자동 기동·대기 옵션**:
+  - `--host` (기본 `127.0.0.1` / `KNOWLEDGE_DAEMON_HOST`), `--port` (기본 `28765` / `KNOWLEDGE_DAEMON_PORT`), `--client` (`codex|claude-code|antigravity`, 자동 기동 시 사용)
+  - `--timeout`: HTTP 요청 제한 초 (`find` 기본 `30`, `status` 기본 `5`, `sync` 기본 `300`)
+  - `--wait-timeout`: 데몬 준비 대기 상한 초 (`find`, `sync` 기본 `120`)
+  - `--no-auto-start`: 데몬이 꺼져 있을 때 자동 기동하지 않고 즉시 종료 코드 `2`로 실패
+  - `--no-wait`: 데몬이 `starting`/`indexing` 상태일 때 대기하지 않고 즉시 종료 코드 `3`으로 실패
+- **타임아웃 시 재전송 금지**: `sync` 요청 전송 후 타임아웃(종료 코드 `4`)이 발생해도 **절대 자동 재전송하지 마세요.** `knowledge-mcp status`로 실제 완료 여부를 먼저 확인합니다.
+
+#### 종료 코드 규약
+
+| 종료 코드 | 의미 |
+| :---: | :--- |
+| `0` | 정상 완료 (`sync`는 모든 모델이 `status == "completed"`이고 `failed == 0`일 때) |
+| `1` | 일반 오류, 요청/파라미터 검증 오류(`400`/`422`), 검색·동기화 런타임 오류(`500`), 또는 `sync` 부분 실패(결과 JSON/요약은 `stdout` 출력) |
+| `2` | 데몬 미실행 (`status` 또는 `--no-auto-start`) |
+| `3` | 데몬 준비 미완료 (`--no-wait` 상태에서 `starting`/`indexing`, 또는 부트스트랩 실패 `503 daemon_unavailable`) |
+| `4` | 준비 대기 타임아웃(`--wait-timeout`) 또는 HTTP 요청 타임아웃(`--timeout`) |
+
+#### 사내 MCP 미등록 환경에서의 단독 운영 방법
+
+1. **사전 기동(1회)**: 프로젝트 루트 `.env`에 `KNOWLEDGE_VAULT_ROOT`, `KNOWLEDGE_PROJECT_ROOT`를 설정하고 `knowledge-mcp daemon start`로 데몬을 띄워 둡니다.
+2. **무환경변수 질의**: 데몬이 이미 `127.0.0.1:28765`에서 실행 중이면 `find`, `status`, `sync`는 시작 시 `Settings.from_env()`를 호출하지 않으므로 **새 PowerShell/CMD 창이나 에이전트 셸에 `KNOWLEDGE_VAULT_ROOT`가 없어도 즉시 동작**합니다. (`KNOWLEDGE_VAULT_ROOT`는 꺼진 데몬을 자동 기동할 때만 필요합니다.)
+3. **보안 및 프라이버시**: `/api/*` 라우트도 `/mcp`와 동일하게 `HostOriginGuardMiddleware`(허용되지 않은 `Host` → `421`, 외부 `Origin` → `403`)로 보호되며, 모든 HTTP 오류는 `{"code", "error"}` 형식으로만 반환되고 쿼리 원문·경로·본문·예외 원문은 응답과 `state.sqlite3`, `daemon.log`에 남지 않습니다.
 
 ---
 
