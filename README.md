@@ -77,16 +77,22 @@ The [2026-10-21 BF16 results and cutover runbook](docs/2026-10-21-bf16-inference
 [ Obsidian Vault Files ] (.md, .txt, .pdf)
          │
          ▼
-[ AI MCP Clients ] (Codex, Claude Code, Antigravity)
-         │  (stdio)
-         ▼
-[ Stdio Protocol Proxy ]  <-- Official FastMCP proxy per client; era mirroring
-         │  (Streamable HTTP: http://127.0.0.1:28765/mcp)
-         ▼
-[ Single HTTP Daemon (Port 28765, /health) ]
+┌───────────────────────────────────────────────────────────────────────────────┐
+│  [ AI MCP Clients ] (Codex, Claude, Antigravity)   [ CLI / AI Agent Shell ]   │
+│           │  (stdio)                                       │  (direct CLI)    │
+│           ▼                                                ▼                  │
+│  [ Stdio Protocol Proxy ]                         knowledge-mcp find|status|sync
+│   (knowledge-mcp serve)                                    │                  │
+│           │  (Streamable HTTP: /mcp)                       │  (JSON REST API) │
+└───────────┼────────────────────────────────────────────────┼──────────────────┘
+            │                                                │
+            └──────────────────────┬─────────────────────────┘
+                                   ▼
+[ Single HTTP Daemon (127.0.0.1:28765, /health) ]
+   ├── HostOriginGuardMiddleware (Host 421 / foreign Origin 403)
    ├── BGE-m3-ko Embedding Model (GPU / CUDA)
    ├── bge-reranker-v2-m3-ko (CUDA/CPU Warmup)
-   └── FastMCP Tools: qdrant-find, knowledge-index-status, knowledge-index-sync
+   └── Shared Domain Core: /mcp & /api/find, /api/status, /api/sync
          │
          ├──> [ Local Qdrant 1.19.1 ] (Port 26333 / 26334)
          │       └── Dense vectors, BM25 index, text chunks & payloads
@@ -215,6 +221,37 @@ Manage the shared background daemon using the `daemon` subcommands:
 .\.venv\Scripts\knowledge-mcp.exe daemon stop
 ```
 
+### 4.4 Direct CLI Queries (Without MCP Registration)
+Both humans and AI agents (including environments where MCP registration is unavailable or restricted) can query, inspect, and sync the running daemon directly via `knowledge-mcp`:
+
+```powershell
+# Semantic + BM25 search (default stdout: MCP-parity JSON {"result": [...]})
+.\.venv\Scripts\knowledge-mcp.exe find "CUDA optimization" -n 5 -t diary,experience
+
+# Human-readable text summary
+.\.venv\Scripts\knowledge-mcp.exe find "CUDA optimization" --text --no-rerank
+
+# Inspect daemon and index status (never auto-starts a stopped daemon)
+.\.venv\Scripts\knowledge-mcp.exe status --text
+
+# Trigger incremental sync (or full rebuild)
+.\.venv\Scripts\knowledge-mcp.exe sync
+.\.venv\Scripts\knowledge-mcp.exe sync --rebuild --force-full-hash
+```
+
+- **No Env Required for Running Daemon**: Once the daemon is running on `127.0.0.1:28765`, `find`, `status`, and `sync` work from any new shell without re-exporting `KNOWLEDGE_VAULT_ROOT`. `KNOWLEDGE_VAULT_ROOT` (via environment or `.env`) is only needed if `find` or `sync` must auto-start a stopped daemon.
+- **Stream Separation & Formats**: `stdout` emits UTF-8 JSON (`ensure_ascii=False, indent=2`) by default or a compact summary with `--text`; daemon startup/readiness progress and error messages go to `stderr`.
+- **Key Flags**:
+  - `find`: `-n/--limit` (1–20, default `8`), `-t/--document-type` and `-f/--file-type` (repeatable or comma-separated), `--created-from/to`, `--modified-from/to` (`YYYY-MM-DD`), `--include-private`, `--no-rerank`, `--embedding-model`, `--timeout` (default `30`s), `--wait-timeout` (default `120`s), `--no-auto-start`, `--no-wait`, `--client`, `--host`, `--port`, `--text`.
+  - `status`: `--timeout` (default `5`s), `--host`, `--port`, `--text`.
+  - `sync`: `--rebuild`, `--force-full-hash`, `--timeout` (default `300`s), `--wait-timeout` (default `120`s), `--no-auto-start`, `--no-wait`, `--client`, `--host`, `--port`, `--text`.
+- **Auto-Start, Readiness & Exit Codes**: By default, `find` and `sync` auto-start a stopped daemon and wait up to `--wait-timeout` for readiness (`starting`/`indexing` for `find`, `starting` for `sync`). Use `--no-auto-start` or `--no-wait` to fail fast. Never automatically resend `sync` after a timeout—inspect `knowledge-mcp status` instead.
+  - `0`: success (`sync` completed with `failed == 0` across all models)
+  - `1`: general/validation/execution error or partial `sync` failure
+  - `2`: daemon not running (`status` or `--no-auto-start`)
+  - `3`: daemon not ready (`--no-wait` while `starting`/`indexing`, or `503 daemon_unavailable`)
+  - `4`: readiness wait timeout (`--wait-timeout`) or HTTP request timeout (`--timeout`)
+
 ---
 
 ### Backfill reranker input in an existing collection
@@ -273,13 +310,18 @@ During cutover, close the old clients/proxies, stop the old daemon, and confirm 
 
 ---
 
-## 6. MCP Tools Reference
+## 6. MCP Tools & HTTP REST API Reference
 
-| Tool Name | Description | Key Parameters |
-| :--- | :--- | :--- |
-| `qdrant-find` | Hybrid semantic + BM25 search across your Vault. | `query` (str, required)<br>`document_type` (list[str])<br>`file_type` (`["md", "txt", "pdf"]`)<br>`created_from`/`created_to` (`YYYY-MM-DD`)<br>`include_private` (bool, default: `false`)<br>`rerank` (bool, default: `true`)<br>`limit` (int, default: 8) |
-| `knowledge-index-status` | Inspect indexing health, point counts, and errors. | *None* |
-| `knowledge-index-sync` | Trigger an on-demand incremental sync from chat. | `rebuild` (bool, default: `false`) |
+| Tool Name | HTTP REST Endpoint | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `qdrant-find` | `POST /api/find` | Hybrid semantic + BM25 search across your Vault. | `query` (str, required)<br>`document_type` (list[str])<br>`file_type` (`["md", "txt", "pdf"]`)<br>`created_from`/`created_to` (`YYYY-MM-DD`)<br>`modified_from`/`modified_to` (`YYYY-MM-DD`)<br>`include_private` (bool, default: `false`)<br>`rerank` (bool, default: `true`)<br>`limit` (int, default: 8)<br>`embedding_model` (str \| null) |
+| `knowledge-index-status` | `GET /api/status` | Inspect indexing health, point counts, and errors. | *None* |
+| `knowledge-index-sync` | `POST /api/sync` | Trigger an on-demand incremental sync. | `rebuild` (bool, default: `false`)<br>`force_full_hash` (bool, default: `false`) |
+
+The JSON REST endpoints (`/api/find`, `/api/status`, `/api/sync`) run on the same FastMCP HTTP app and share 1:1 domain parity with `/mcp`:
+- **Same Security & Privacy Guarantees**: Protected by `HostOriginGuardMiddleware` (invalid `Host` → `421`, foreign `Origin` → `403`) on `127.0.0.1`, and never write raw queries, document bodies, paths, or exception strings to `state.sqlite3`, `daemon.log`, or HTTP error responses.
+- **Stable Error Envelope**: All 4xx/5xx REST errors return `{"code": "<stable_code>", "error": "<safe_message>"}` (`400 invalid_request`, `422 validation_error`, `503 daemon_starting` / `daemon_indexing` / `daemon_unavailable`, `500 search_failed` / `sync_failed`).
+- **Response Parity**: `POST /api/find` returns `{"result": [...]}` identical to `qdrant-find`'s `structured_content` (omitting `embedding_text`); `GET /api/status` returns the `knowledge-index-status` dictionary; `POST /api/sync` returns the per-model `IndexRunSummary` dictionary.
 
 The proxy's tool-call timeout defaults to 15 seconds (`KNOWLEDGE_PROXY_TIMEOUT` overrides it). A timeout or cancellation does not establish whether sync completed: cancellation can stop work after partial progress. An interrupted index run records `partial` with `sync_cancelled`; the next ordinary incremental sync reconciles its manifest and vector generations. The proxy does not automatically retry tool calls. Inspect `knowledge-index-status` and the daemon logs before deciding whether to retry an incremental sync; never automatically resend sync or rebuild after a timeout.
 
