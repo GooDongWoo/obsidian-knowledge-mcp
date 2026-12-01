@@ -5,12 +5,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from .config import Settings
+from .service import spawn_detached
 from .state import index_lock
 
 OWNER_MARKER = ".knowledge-native-owner.json"
@@ -72,14 +72,17 @@ def _start_native(settings: Settings):
     # Keep the previous launch log; service installations use WinSW rotation.
     if log_path.exists():
         log_path.replace(storage / "native.previous.log")
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {"start_new_session": True}
     with log_path.open("ab") as log:
-        process = subprocess.Popen(
+        spawn = spawn_detached(
             [str(Path(executable).resolve()), "--config-path", str(config)],
-            cwd=storage, env=environment, stdin=subprocess.DEVNULL,
-            stdout=log, stderr=log, **options,
+            cwd=storage,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            close_fds=True,
         )
-    return process, log_path
+    return spawn.process, log_path
 
 
 def ensure_qdrant(settings: Settings, *, timeout_seconds: int = 60) -> None:
