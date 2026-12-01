@@ -92,23 +92,30 @@ Private/Confidential/
 
 ## 4. 문서 유형 자동 분류 (`.knowledge-types.yaml`)
 
-개별 파일마다 Frontmatter에 `document_type`을 일일이 적지 않아도, 특정 디렉터리 경로에 있는 파일에 기본 유형을 자동으로 부여할 수 있습니다.
+개별 파일마다 Frontmatter에 `document_type`을 일일이 적지 않아도, 특정 경로 패턴에 있는 파일에 기본 유형을 자동으로 부여할 수 있습니다.
 
-- **위치**: 프로젝트 루트 폴더의 `.knowledge-types.yaml`
+- **설정 방법**: 프로젝트 루트의 `.knowledge-types.yaml.example`을 `.knowledge-types.yaml`(git 무시 파일)로 복사한 뒤 본인 볼트 구조에 맞게 수정합니다.
+- **문법**: `gitwildmatch` 패턴을 사용하며, 위에서 아래로 첫 번째 매칭된 유형이 적용됩니다.
+- **변경 반영**: `.knowledge-types.yaml` 해시는 증분 색인 시그니처에 포함되므로 파일 수정 후 데몬 재기동 없이 `knowledge-mcp sync`만 실행하면 변경된 분류가 자동 반영됩니다.
 
 ```yaml
-rules:
-  - path_prefix: "Diary/"
-    document_type: "diary"
-  - path_prefix: "Research/Papers/"
-    document_type: "paper"
-  - path_prefix: "Career/Awards/"
-    document_type: "award"
-  - path_prefix: "Notes/Meetings/"
-    document_type: "meeting"
+types:
+  diary:
+    paths:
+      - "Daily/**"
+  project:
+    paths:
+      - "Projects/**"
+  paper:
+    paths:
+      - "Research/Papers/**"
+  meeting:
+    paths:
+      - "**/*meeting*"
 ```
 
-- 파일 자체의 Frontmatter나 Sidecar YAML에 `document_type`이 지정되어 있으면 해당 값이 우선 적용됩니다.
+- 파일 자체의 Frontmatter나 Sidecar YAML에 `document_type`이 지정되어 있으면 해당 값이 최우선 적용됩니다.
+- 어떤 규칙에도 매칭되지 않은 파일은 기본값 `"other"`로 분류됩니다.
 
 ---
 

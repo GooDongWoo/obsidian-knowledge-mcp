@@ -118,8 +118,8 @@ def test_discovery_applies_ignore_rules_and_does_not_escape_vault(settings):
     assert ignored_dir not in sources
 
 
-def test_configured_path_rule_precedes_limited_name_inference(settings):
-    source = settings.vault_root / "10_Daily" / "수상-notes.txt"
+def test_configured_path_rule_classifies_document_type(settings):
+    source = settings.vault_root / "10_Daily" / "entry.txt"
     source.parent.mkdir(parents=True)
     source.write_text("Daily note", encoding="utf-8")
     (settings.project_root / ".knowledge-types.yaml").write_text(
@@ -132,14 +132,25 @@ def test_configured_path_rule_precedes_limited_name_inference(settings):
     assert doc.document_type_source == "path_rule"
 
 
-def test_limited_path_name_inference_has_its_own_provenance(settings):
-    source = settings.vault_root / "수상-notes.txt"
-    source.write_text("Award note", encoding="utf-8")
+def test_unconfigured_korean_filename_falls_back_to_other_without_hardcoded_inference(settings):
+    for name in ("수상-notes.txt", "경험-retro.txt", "아이디어-memo.txt", "브레인스토밍.txt"):
+        source = settings.vault_root / name
+        source.write_text("Unconfigured note", encoding="utf-8")
+
+        doc = parse_source(source, settings)
+
+        assert doc.document_type == "other"
+        assert doc.document_type_source == "fallback"
+
+
+def test_frontmatter_generic_type_key_does_not_override_document_type(settings):
+    source = settings.vault_root / "dashboard.md"
+    source.write_text("---\ntype: project\n---\n\n# Dashboard\n\nBody text.\n", encoding="utf-8")
 
     doc = parse_source(source, settings)
 
-    assert doc.document_type == "award"
-    assert doc.document_type_source == "inference"
+    assert doc.document_type == "other"
+    assert doc.document_type_source == "fallback"
 
 
 def test_chunks_keep_source_lines_and_prefix_only_embedding_text(settings):

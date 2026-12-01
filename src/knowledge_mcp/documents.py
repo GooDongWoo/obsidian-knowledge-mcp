@@ -487,10 +487,6 @@ def _document_type(
             for pattern in (details or {}).get("paths", []):
                 if pathspec.PathSpec.from_lines("gitwildmatch", [pattern]).match_file(relative_path):
                     return str(name), "path_rule"
-    lower_path = relative_path.casefold()
-    for keyword, name in (("브레인스토밍", "brainstorming"), ("아이디어", "brainstorming"), ("수상", "award"), ("상장", "award"), ("경험", "experience")):
-        if keyword in lower_path:
-            return name, "inference"
     return "other", "fallback"
 
 
