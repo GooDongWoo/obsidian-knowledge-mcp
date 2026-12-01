@@ -123,3 +123,26 @@ def test_native_storage_rejects_relative_override(settings):
         replace(settings, qdrant_native_storage=Path("relative"))
 
 
+@pytest.mark.skipif(__import__("sys").platform != "win32", reason="Windows detached qdrant flags")
+def test_native_qdrant_uses_detached_breakaway_flags_on_windows(settings, monkeypatch):
+    import subprocess
+    from knowledge_mcp import qdrant_process as native
+    from knowledge_mcp.service import CREATE_BREAKAWAY_FROM_JOB
+
+    Path(settings.qdrant_executable).touch()
+    health = iter([False, False, True])
+    monkeypatch.setattr(native, "_healthy", lambda url: next(health))
+    seen_flags = []
+    process = SimpleNamespace(poll=lambda: None)
+
+    def fake_popen(*args, **kwargs):
+        seen_flags.append(kwargs["creationflags"])
+        if len(seen_flags) == 1:
+            raise PermissionError("Access is denied")
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    ensure_qdrant(settings)
+    base = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    assert seen_flags == [base | CREATE_BREAKAWAY_FROM_JOB, base]
+

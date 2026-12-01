@@ -18,6 +18,7 @@ from typing import Any
 import urllib.request
 
 from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, Settings
+from .service import spawn_detached
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
 
 
@@ -193,29 +194,24 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_INFERENCE_PRECISION"] = settings.inference_precision
     env["KNOWLEDGE_DAEMON_BACKGROUND"] = "1"
 
-    popen_kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_HIDE
-        popen_kwargs["creationflags"] = creationflags
-        popen_kwargs["startupinfo"] = startupinfo
-    else:
-        popen_kwargs["start_new_session"] = True
-
     # The child installs rotating safe streams. An inherited raw file handle
     # would bypass both privacy filtering and rotation for its entire lifetime.
-    proc = subprocess.Popen(
+    spawn = spawn_detached(
         cmd,
-        cwd=str(settings.project_root),
+        cwd=settings.project_root,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
         env=env,
         close_fds=True,
-        **popen_kwargs,
     )
+    if sys.platform == "win32" and not spawn.broke_away:
+        print(
+            "Note: daemon started inside caller job; run 'knowledge-mcp daemon install' "
+            "for persistent background survival.",
+            file=sys.stderr,
+        )
+    proc = spawn.process
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

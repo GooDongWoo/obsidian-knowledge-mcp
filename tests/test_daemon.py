@@ -124,6 +124,8 @@ def test_start_daemon_process_launches(settings):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only headless process flags")
 def test_start_daemon_process_win32_headless(settings):
     import subprocess
+    from knowledge_mcp.service import CREATE_BREAKAWAY_FROM_JOB
+
     mock_proc = MagicMock()
     mock_proc.pid = 9999
     mock_proc.poll.return_value = None
@@ -135,7 +137,11 @@ def test_start_daemon_process_win32_headless(settings):
         start_daemon_process(settings, port=28765, timeout=5.0)
         assert mock_popen.called
         kwargs = mock_popen.call_args.kwargs
-        assert kwargs["creationflags"] == (subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        assert kwargs["creationflags"] == (
+            subprocess.CREATE_NO_WINDOW
+            | subprocess.CREATE_NEW_PROCESS_GROUP
+            | CREATE_BREAKAWAY_FROM_JOB
+        )
         assert kwargs["startupinfo"] is not None
         assert kwargs["startupinfo"].dwFlags & subprocess.STARTF_USESHOWWINDOW
         assert kwargs["startupinfo"].wShowWindow == subprocess.SW_HIDE
