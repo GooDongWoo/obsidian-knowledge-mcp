@@ -10,6 +10,7 @@
 !.env.example
 *.local
 .knowledgeignore.local
+.knowledge-types.yaml
 
 # Agent workspace junctions & runtime artifacts
 .superpowers/

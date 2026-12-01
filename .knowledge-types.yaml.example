@@ -1,0 +1,19 @@
+# Copy this file to .knowledge-types.yaml (git-ignored) and customize
+# document_type classification rules for your own Vault structure.
+# Patterns use gitignore-style gitwildmatch syntax relative to the Vault root.
+# Frontmatter or sidecar YAML `document_type:` always takes precedence.
+# Files that match no rule default to `other`.
+
+types:
+  diary:
+    paths:
+      - "Daily/**"
+  project:
+    paths:
+      - "Projects/**"
+  reference:
+    paths:
+      - "Resources/**"
+  meeting:
+    paths:
+      - "**/*meeting*"

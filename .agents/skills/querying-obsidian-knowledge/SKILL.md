@@ -70,7 +70,7 @@ The invocation method for `obsidian_knowledge` tools depends on the AI client an
   - `true`: Cross-Encoder (`bge-reranker-v2-m3-ko`) second-stage reranking score. Recommended when semantic relevance is critical.
 - `include_private` (boolean, default: `false`): Whether to include `security: private` documents. Set to `true` only when the user explicitly requests or approves including private documents.
 - `document_type` (list[string] | null): Document type filter.
-  - Default supported types: `"diary"` (`10_Daily/**`), `"experience"` (`**/*경험*`), `"brainstorming"` (`**/*아이디어*`, `**/*브레인스토밍*`), `"award"` (`**/*수상*`, `**/*상장*`), `"other"` (miscellaneous).
+  - Matches explicit frontmatter/sidecar `document_type`, user-defined path rules in `.knowledge-types.yaml` (copied from `.knowledge-types.yaml.example`), or `"other"` when unmatched.
 - `file_type` (list[string] | null): File extension filter (choose from `["md"]`, `["txt"]`, `["pdf"]`).
 - `created_from` / `created_to` (string | null): Creation date range (`YYYY-MM-DD` format, 00:00:00 to 23:59:59 Seoul time).
 - `modified_from` / `modified_to` (string | null): Modification date range (`YYYY-MM-DD` format).
