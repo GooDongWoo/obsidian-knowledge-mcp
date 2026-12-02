@@ -739,3 +739,82 @@ async def test_http_app_with_idle_middleware_tracks_api_and_ignores_health(tmp_p
         with anyio.CancelScope(shield=True):
             await task
         listener.close()
+
+
+@pytest.mark.anyio
+async def test_idle_watchdog_blocks_reranker_warmup_and_bootstrap_failure_refreshes_activity(tmp_path, monkeypatch):
+    import asyncio
+    from knowledge_mcp import cli
+    from knowledge_mcp.daemon import _DaemonRuntime
+
+    settings = Settings.from_paths(vault_root=tmp_path / "v", project_root=tmp_path / "p")
+    runtime = _DaemonRuntime(settings, idle_timeout_seconds=10.0)
+    runtime.status["state"] = "ready"
+    runtime.status["phase"] = "reranker_warmup"
+    future_now = runtime.last_activity + 100.0
+    assert runtime.is_idle(now=future_now) is False
+
+    runtime.status["phase"] = "idle"
+    assert runtime.is_idle(now=future_now) is True
+
+    # Even when bootstrap fails after a slow attempt, last_activity is refreshed in finally
+    runtime.last_activity = 0.0
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: (_ for _ in ()).throw(RuntimeError("qdrant down")))
+    await runtime.bootstrap()
+    assert runtime.status["state"] == "error"
+    assert runtime.dependencies_ready.is_set()
+    assert runtime.last_activity > 0.0
+
+
+def test_start_and_stop_daemon_process_survive_service_status_errors(settings):
+    fake_service = MagicMock()
+    fake_service.status.side_effect = RuntimeError("corrupt status")
+    mock_proc = MagicMock(pid=6543)
+    mock_proc.poll.return_value = None
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
+         patch("knowledge_mcp.daemon.spawn_detached", return_value=MagicMock(process=mock_proc, broke_away=True)) as mock_spawn:
+        pid = start_daemon_process(settings, port=28765, timeout=5.0)
+        assert pid == 6543
+        mock_spawn.assert_called_once()
+
+    settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+    (settings.runtime_dir / "daemon.pid").write_text("6543", encoding="utf-8")
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[True, False]), \
+         patch("subprocess.run") as mock_run, \
+         patch("os.kill") as mock_kill:
+        assert stop_daemon_process(settings, port=28765, timeout=2.0) is True
+        if sys.platform == "win32":
+            assert mock_run.called
+        else:
+            assert mock_kill.called
+
+
+def test_start_daemon_process_broke_away_false_writes_stderr_only_when_present(settings, capsys):
+    fake_service = MagicMock()
+    fake_service.status.return_value = MagicMock(installed=False)
+    mock_proc = MagicMock(pid=7654)
+    mock_proc.poll.return_value = None
+    spawn_result = MagicMock(process=mock_proc, broke_away=False)
+
+    with patch("sys.platform", "win32"), \
+         patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
+         patch("knowledge_mcp.daemon.spawn_detached", return_value=spawn_result):
+        assert start_daemon_process(settings, port=28765, timeout=5.0) == 7654
+    captured = capsys.readouterr()
+    assert "knowledge-mcp daemon install" in captured.err
+    assert captured.out == ""
+
+    with patch("sys.platform", "win32"), \
+         patch("sys.stderr", None), \
+         patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
+         patch("knowledge_mcp.daemon.spawn_detached", return_value=spawn_result):
+        assert start_daemon_process(settings, port=28765, timeout=5.0) == 7654
+    captured_none = capsys.readouterr()
+    assert captured_none.out == ""
+    assert captured_none.err == ""
+

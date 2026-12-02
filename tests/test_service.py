@@ -428,3 +428,109 @@ def test_launchd_user_service_uninstall_ignores_other_project(service_settings, 
     assert mgr.uninstall() is False
     assert other_mgr.plist_path.is_file()
     assert all(cmd[:2] != ["launchctl", "bootout"] for cmd in recorded)
+
+
+def test_run_service_cmd_decodes_cp949_and_utf16le_bytes_on_win32(monkeypatch):
+    cp949_msg = "성공: 예약된 작업이 만들어졌습니다.".encode("cp949")
+    xml_text = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><WorkingDirectory>C:\\work</WorkingDirectory></Exec></Actions></Task>'
+    utf16_bom_bytes = xml_text.encode("utf-16")
+    utf16_le_nobom_bytes = xml_text.encode("utf-16-le")
+
+    seen_kwargs = []
+
+    def make_fake_run(stdout, stderr=b"", returncode=0):
+        def fake_run(cmd, **kwargs):
+            seen_kwargs.append(kwargs)
+            return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
+        return fake_run
+
+    monkeypatch.setattr(subprocess, "run", make_fake_run(cp949_msg))
+    completed = service._run_service_cmd(["schtasks", "/Create"], platform="win32")
+    assert "text" not in seen_kwargs[-1]
+    assert completed.stdout == "성공: 예약된 작업이 만들어졌습니다."
+
+    # Non-zero exit with CP949 stderr raises RuntimeError with decoded Korean text, not UnicodeDecodeError
+    monkeypatch.setattr(subprocess, "run", make_fake_run(b"", stderr=cp949_msg, returncode=1))
+    with pytest.raises(RuntimeError, match="성공: 예약된 작업이 만들어졌습니다."):
+        service._run_service_cmd(["schtasks", "/Create"], platform="win32")
+
+    # UTF-16 with BOM
+    monkeypatch.setattr(subprocess, "run", make_fake_run(utf16_bom_bytes))
+    completed_bom = service._run_service_cmd(["schtasks", "/Query"], platform="win32")
+    assert "<WorkingDirectory>C:\\work</WorkingDirectory>" in completed_bom.stdout
+
+    # UTF-16LE without BOM
+    monkeypatch.setattr(subprocess, "run", make_fake_run(utf16_le_nobom_bytes))
+    completed_nobom = service._run_service_cmd(["schtasks", "/Query"], platform="win32")
+    assert "<WorkingDirectory>C:\\work</WorkingDirectory>" in completed_nobom.stdout
+
+    # POSIX decodes utf-8 with replacement, and None becomes ""
+    assert service._decode_service_output(None, platform="linux") == ""
+    assert service._decode_service_output(b"ok-\xff", platform="linux") == "ok-\ufffd"
+
+
+def test_windows_task_service_render_xml_uses_resolve_path_fallback(service_settings, monkeypatch):
+    mgr = service.get_service_manager(service_settings, platform="win32")
+    expected = str(service_settings.project_root.resolve())
+    real_resolve = Path.resolve
+
+    def flaky_resolve(self, *args, **kwargs):
+        if self == service_settings.project_root:
+            raise OSError("simulated resolve error")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+    rendered = mgr.render_xml("on-demand")
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert ET.fromstring(rendered).findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == expected
+
+
+def test_systemd_user_service_status_handles_corrupt_or_unreadable_unit(service_settings, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    mgr = service.get_service_manager(service_settings, platform="linux", home_dir=home)
+    mgr.unit_path.parent.mkdir(parents=True, exist_ok=True)
+    mgr.unit_path.write_bytes(b"\xff\xfe\x00\x80invalid-utf8")
+
+    assert mgr.status().installed is False
+
+    def raise_os_error(self, *args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", raise_os_error)
+    assert mgr.status().installed is False
+
+
+def test_launchd_user_service_status_rejects_non_dict_plist(service_settings, tmp_path):
+    home = tmp_path / "mac_home"
+    mgr = service.get_service_manager(service_settings, platform="darwin", home_dir=home)
+    mgr.plist_path.parent.mkdir(parents=True, exist_ok=True)
+    mgr.plist_path.write_bytes(plistlib.dumps(["bad"], fmt=plistlib.FMT_XML))
+
+    status = mgr.status()
+    assert status.installed is False
+    assert status.mode is None
+
+
+def test_launchd_user_service_install_boots_out_before_overwriting_existing_plist(service_settings, tmp_path, monkeypatch):
+    home = tmp_path / "mac_home"
+    monkeypatch.setattr(service, "_current_uid", lambda: 501)
+    mgr = service.get_service_manager(service_settings, platform="darwin", home_dir=home)
+    mgr.plist_path.parent.mkdir(parents=True, exist_ok=True)
+    old_bytes = mgr.render_plist("on-demand")
+    mgr.plist_path.write_bytes(old_bytes)
+
+    events = []
+
+    def fake_run(cmd, **kw):
+        events.append((cmd[:2], mgr.plist_path.read_bytes() == old_bytes))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    mgr.install("on-logon")
+
+    assert events == [
+        (["launchctl", "bootout"], True),
+        (["launchctl", "bootstrap"], False),
+    ]
+    assert plistlib.loads(mgr.plist_path.read_bytes())["RunAtLoad"] is True
+

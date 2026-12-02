@@ -173,7 +173,11 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     log_path = settings.runtime_dir / "daemon.log"
 
     service = get_service_manager(settings, host=host, port=port)
-    if service.status().installed:
+    try:
+        service_installed = service.status().installed
+    except Exception:
+        service_installed = False
+    if service_installed:
         try:
             service.start()
         except Exception:
@@ -229,7 +233,7 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
         env=env,
         close_fds=True,
     )
-    if sys.platform == "win32" and not spawn.broke_away:
+    if sys.platform == "win32" and not spawn.broke_away and sys.stderr is not None:
         print(
             "Note: daemon started inside caller job; run 'knowledge-mcp daemon install' "
             "for persistent background survival.",
@@ -272,7 +276,11 @@ def stop_daemon_process(
         settings = Settings.from_env("codex")
 
     service = get_service_manager(settings, host=host, port=port)
-    if service.status().installed:
+    try:
+        service_installed = service.status().installed
+    except Exception:
+        service_installed = False
+    if service_installed:
         try:
             service.stop()
         except Exception:
@@ -443,7 +451,7 @@ class _DaemonRuntime:
             return False
         if self.active_requests > 0 or self.sync_tasks:
             return False
-        if self.status["state"] in {"starting", "indexing"}:
+        if self.status["state"] in {"starting", "indexing"} or self.status.get("phase") == "reranker_warmup":
             return False
         current = time.monotonic() if now is None else now
         return (current - self.last_activity) >= self.idle_timeout_seconds
@@ -485,7 +493,6 @@ class _DaemonRuntime:
                 finally:
                     self.status["phase"] = "idle"
                 self.application.index_snapshot = await self.application.read_index_status()
-            self.record_activity()
         except asyncio.CancelledError:
             self.status.update(state="error", phase="stopped")
             self.status["last_error"] = self.status["last_error"] or "startup_cancelled"
@@ -494,6 +501,7 @@ class _DaemonRuntime:
             self.status.update(state="error", phase="idle", last_error="bootstrap_failed")
             logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"})
         finally:
+            self.record_activity()
             self.dependencies_ready.set()
 
     async def sync(self, *, rebuild: bool = False, force_full_hash: bool = False) -> dict[str, Any]:

@@ -143,16 +143,50 @@ def _daemon_run_args(settings: Settings, host: str, port: int) -> list[str]:
     ]
 
 
+def _decode_service_output(data: bytes | str | None, *, platform: str) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    if platform == "win32":
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                return data.decode("utf-16")
+            except UnicodeDecodeError:
+                return data.decode("utf-16", errors="replace")
+        if b"\x00" in data[:64]:
+            try:
+                return data.decode("utf-16-le")
+            except UnicodeDecodeError:
+                return data.decode("utf-8", errors="replace")
+        for codec in ("utf-8", "oem", "mbcs"):
+            try:
+                return data.decode(codec)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return data.decode("utf-8", errors="replace")
+    return data.decode("utf-8", errors="replace")
+
+
 def _run_service_cmd(
     cmd: list[str],
     *,
     check: bool = True,
     platform: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    kwargs: dict[str, Any] = {"capture_output": True, "text": True, "check": False}
-    if (sys.platform if platform is None else platform) == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+    target_platform = sys.platform if platform is None else platform
+    kwargs: dict[str, Any] = {"capture_output": True, "check": False}
+    if target_platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    completed = subprocess.run(cmd, **kwargs)
+    raw = subprocess.run(cmd, **kwargs)
+    stdout = _decode_service_output(raw.stdout, platform=target_platform)
+    stderr = _decode_service_output(raw.stderr, platform=target_platform)
+    completed = subprocess.CompletedProcess(
+        getattr(raw, "args", cmd),
+        raw.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
     if check and completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip() or f"exit code {completed.returncode}"
         raise RuntimeError(f"Service command failed ({' '.join(cmd[:2])}): {detail}")
@@ -213,7 +247,7 @@ class WindowsTaskService(DaemonService):
         exe = xml_escape(_daemon_python_executable("win32"))
         args = xml_escape(subprocess.list2cmdline(_daemon_run_args(self.settings, self.host, self.port)))
         assert self.settings.project_root is not None
-        workdir = xml_escape(str(self.settings.project_root.resolve()))
+        workdir = xml_escape(_resolve_path(self.settings.project_root))
         user_id = _current_windows_user()
         user_id_tag = f"      <UserId>{xml_escape(user_id)}</UserId>\n" if user_id else ""
         triggers = (
@@ -430,7 +464,10 @@ class SystemdUserService(DaemonService):
         not_installed = ServiceStatus(installed=False, mode=None, backend=self.backend, target=str(self.unit_path))
         if not self.unit_path.is_file():
             return not_installed
-        text = self.unit_path.read_text(encoding="utf-8")
+        try:
+            text = self.unit_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return not_installed
         if f"WorkingDirectory={self.settings.project_root}" not in text.splitlines():
             return not_installed
         try:
@@ -492,8 +529,9 @@ class LaunchdUserService(DaemonService):
         """Write the LaunchAgent plist and bootstrap it into the user's GUI domain."""
         mode = _validate_mode(mode)
         self.plist_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.plist_path.is_file():
+            _run_service_cmd(["launchctl", "bootout", self._domain, str(self.plist_path)], check=False, platform="darwin")
         self.plist_path.write_bytes(self.render_plist(mode))
-        _run_service_cmd(["launchctl", "bootout", self._domain, str(self.plist_path)], check=False, platform="darwin")
         _run_service_cmd(["launchctl", "bootstrap", self._domain, str(self.plist_path)], platform="darwin")
         return ServiceStatus(installed=True, mode=mode, backend=self.backend, target=str(self.plist_path))
 
@@ -521,6 +559,8 @@ class LaunchdUserService(DaemonService):
         try:
             parsed = plistlib.loads(self.plist_path.read_bytes())
         except Exception:
+            return not_installed
+        if not isinstance(parsed, dict):
             return not_installed
         if parsed.get("WorkingDirectory") != str(self.settings.project_root):
             return not_installed
