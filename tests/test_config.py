@@ -40,3 +40,16 @@ def test_settings_accept_bge_model(tmp_path, monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(tmp_path / "project"))
     monkeypatch.setenv("KNOWLEDGE_DENSE_MODEL", "dragonkue/BGE-m3-ko")
     assert Settings.from_env("codex").dense_model == "dragonkue/BGE-m3-ko"
+
+
+def test_settings_idle_timeout_defaults_to_zero_and_validates(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(tmp_path / "vault"))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(tmp_path / "project"))
+    assert Settings.from_env("codex").daemon_idle_timeout_minutes == 0
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "60")
+    assert Settings.from_env("codex").daemon_idle_timeout_minutes == 60
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "-5")
+    with pytest.raises(ValueError, match="daemon_idle_timeout_minutes"):
+        Settings.from_env("codex")

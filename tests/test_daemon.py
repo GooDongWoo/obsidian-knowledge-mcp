@@ -543,3 +543,97 @@ def test_run_daemon_disables_console_when_background_or_stderr_none(settings, mo
 
     assert console_values == [False, False, True]
 
+
+@pytest.mark.anyio
+async def test_idle_watchdog_fires_only_when_ready_and_inactive(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from dataclasses import replace
+    from fastmcp import Client
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.state import OperationLog
+    from test_server import FakeStore
+
+    settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project"),
+        daemon_idle_timeout_minutes=1,
+    )
+    shutdown_called = asyncio.Event()
+    bootstrap_release = threading.Event()
+    sync_started = asyncio.Event()
+    sync_release = asyncio.Event()
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            sync_started.set()
+            await sync_release.wait()
+            return IndexRunSummary()
+
+    def gated_ensure_qdrant(_):
+        assert bootstrap_release.wait(5)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", gated_ensure_qdrant)
+    monkeypatch.setattr(cli, "_dependencies", lambda _: (FakeStore(), OperationLog(settings.runtime_dir), {"m": Indexer()}))
+
+    try:
+        application = daemon.create_daemon_application(
+            settings,
+            idle_timeout_seconds=0.05,
+            idle_poll_interval=0.01,
+            on_idle_shutdown=shutdown_called.set,
+        )
+        runtime = application.daemon_runtime
+
+        async with Client(application.mcp):
+            # Bootstrap (starting) blocks idle shutdown even after timeout elapses
+            assert application.runtime_status["state"] == "starting"
+            await asyncio.sleep(0.1)
+            assert not shutdown_called.is_set()
+            bootstrap_release.set()
+
+            # Active sync (indexing) blocks idle shutdown even after timeout elapses
+            await asyncio.wait_for(sync_started.wait(), timeout=2.0)
+            await asyncio.sleep(0.1)
+            assert not shutdown_called.is_set()
+            sync_release.set()
+
+            async with asyncio.timeout(2):
+                while application.runtime_status["state"] != "ready":
+                    await asyncio.sleep(0.01)
+
+            # Active request blocks idle shutdown
+            runtime.active_requests = 1
+            await asyncio.sleep(0.1)
+            assert not shutdown_called.is_set()
+
+            # Releasing active request allows idle shutdown after elapsed timeout
+            runtime.active_requests = 0
+            runtime.record_activity()
+            await asyncio.wait_for(shutdown_called.wait(), timeout=2.0)
+    finally:
+        bootstrap_release.set()
+        sync_release.set()
+
+
+@pytest.mark.anyio
+async def test_idle_activity_middleware_tracks_api_but_ignores_health(tmp_path):
+    from knowledge_mcp.daemon import _IdleActivityMiddleware, _DaemonRuntime
+
+    runtime = _DaemonRuntime(Settings.from_paths(vault_root=tmp_path / "v", project_root=tmp_path / "p"))
+    initial = runtime.last_activity
+    seen_active = []
+
+    async def inner(scope, receive, send):
+        seen_active.append((scope["path"], runtime.active_requests))
+
+    mw = _IdleActivityMiddleware(inner, runtime=runtime)
+
+    await mw({"type": "http", "path": "/health"}, None, None)
+    assert seen_active[-1] == ("/health", 0)
+    assert runtime.last_activity == initial
+
+    await mw({"type": "http", "path": "/api/find"}, None, None)
+    assert seen_active[-1] == ("/api/find", 1)
+    assert runtime.active_requests == 0
+    assert runtime.last_activity >= initial
