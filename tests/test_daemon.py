@@ -469,3 +469,77 @@ def test_daemon_logging_restores_streams_and_handlers_after_failure(tmp_path, ca
     print("after cleanup", file=sys.stderr)
     assert "interactive diagnostic" in capsys.readouterr().err
     assert "interactive diagnostic" not in (tmp_path / "daemon.log").read_text(encoding="utf-8")
+
+
+def test_start_daemon_process_delegates_to_installed_os_service(settings):
+    from knowledge_mcp.service import ServiceStatus
+
+    fake_service = MagicMock()
+    fake_service.status.return_value = ServiceStatus(
+        installed=True, mode="on-demand", backend="windows-task-scheduler", target="ObsidianKnowledgeDaemon"
+    )
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, False, True]), \
+         patch("knowledge_mcp.daemon.get_daemon_pid", return_value=7777), \
+         patch("subprocess.Popen") as mock_popen:
+        pid = start_daemon_process(settings, port=28765, timeout=5.0)
+        assert pid == 7777
+        fake_service.start.assert_called_once()
+        mock_popen.assert_not_called()
+
+
+def test_start_daemon_process_falls_back_to_popen_when_service_start_fails(settings):
+    from knowledge_mcp.service import ServiceStatus
+
+    fake_service = MagicMock()
+    fake_service.status.return_value = ServiceStatus(
+        installed=True, mode="on-demand", backend="windows-task-scheduler", target="ObsidianKnowledgeDaemon"
+    )
+    fake_service.start.side_effect = RuntimeError("schtasks blocked")
+    mock_proc = MagicMock(pid=8888)
+    mock_proc.poll.return_value = None
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
+         patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
+        pid = start_daemon_process(settings, port=28765, timeout=5.0)
+        assert pid == 8888
+        fake_service.start.assert_called_once()
+        assert mock_popen.called
+
+
+def test_stop_daemon_process_stops_installed_os_service_first(settings):
+    from knowledge_mcp.service import ServiceStatus
+
+    fake_service = MagicMock()
+    fake_service.status.return_value = ServiceStatus(
+        installed=True, mode="on-demand", backend="systemd-user", target="unit"
+    )
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", return_value=False):
+        assert stop_daemon_process(settings, port=28765, timeout=1.0) is True
+        fake_service.stop.assert_called_once()
+
+
+def test_run_daemon_disables_console_when_background_or_stderr_none(settings, monkeypatch):
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_BACKGROUND", raising=False)
+    console_values = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def fake_daemon_logging(runtime_dir, *, console=False):
+        console_values.append(console)
+        yield
+
+    with patch("knowledge_mcp.daemon.daemon_logging", side_effect=fake_daemon_logging), \
+         patch("knowledge_mcp.daemon._run_daemon"):
+        run_daemon(settings, background=True)
+        with patch("sys.stderr", None):
+            run_daemon(settings, background=False)
+        run_daemon(settings, background=False)
+
+    assert console_values == [False, False, True]
+

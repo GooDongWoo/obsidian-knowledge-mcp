@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import getpass
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -204,6 +205,7 @@ class WindowsTaskService(DaemonService):
         super().__init__(settings, host=host, port=port)
         suffix = "" if port == DEFAULT_DAEMON_PORT else f"-{port}"
         self.task_name = f"ObsidianKnowledgeDaemon{suffix}"
+        self.marker_path = self.settings.runtime_dir / f"service-{self.task_name}.json"
 
     def render_xml(self, mode: ServiceMode) -> str:
         """Render the Task Scheduler XML definition for the requested mode."""
@@ -280,13 +282,26 @@ class WindowsTaskService(DaemonService):
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        self.settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+        assert self.settings.project_root is not None
+        self.marker_path.write_text(
+            json.dumps(
+                {
+                    "task_name": self.task_name,
+                    "project_root": _resolve_path(self.settings.project_root),
+                }
+            ),
+            encoding="utf-8",
+        )
         return ServiceStatus(installed=True, mode=mode, backend=self.backend, target=self.task_name)
 
     def uninstall(self) -> bool:
         """Delete the scheduled task if installed for this project."""
         if not self.status().installed:
+            self.marker_path.unlink(missing_ok=True)
             return False
         _run_service_cmd(["schtasks", "/Delete", "/TN", self.task_name, "/F"], platform="win32")
+        self.marker_path.unlink(missing_ok=True)
         return True
 
     def start(self) -> None:
@@ -300,6 +315,21 @@ class WindowsTaskService(DaemonService):
     def status(self) -> ServiceStatus:
         """Query Task Scheduler XML and verify it targets this project's working directory."""
         not_installed = ServiceStatus(installed=False, mode=None, backend=self.backend, target=self.task_name)
+        if not self.marker_path.is_file():
+            return not_installed
+        try:
+            marker = json.loads(self.marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return not_installed
+        if not isinstance(marker, dict) or marker.get("task_name") != self.task_name:
+            return not_installed
+        marker_root = marker.get("project_root")
+        if (
+            not isinstance(marker_root, str)
+            or self.settings.project_root is None
+            or os.path.normcase(_resolve_path(marker_root)) != os.path.normcase(_resolve_path(self.settings.project_root))
+        ):
+            return not_installed
         try:
             completed = _run_service_cmd(
                 ["schtasks", "/Query", "/TN", self.task_name, "/XML"],

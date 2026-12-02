@@ -21,6 +21,7 @@ from .daemon import (
     start_daemon_process,
     stop_daemon_process,
 )
+from .service import get_service_manager
 from .state import DATABASE_NAME, Manifest, OperationLog, index_lock
 
 
@@ -129,13 +130,40 @@ def _parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
 
     # daemon command
+    def _add_daemon_target_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
+        subparser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
+        subparser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+
     daemon_parser = subparsers.add_parser("daemon", help="Manage background knowledge-mcp daemon")
     daemon_sub = daemon_parser.add_subparsers(dest="daemon_action")
     for action in ("start", "stop", "status", "run"):
         action_parser = daemon_sub.add_parser(action)
-        action_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
-        action_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-        action_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+        _add_daemon_target_args(action_parser)
+        if action == "run":
+            action_parser.add_argument("--background", action="store_true", help="Disable console log mirroring")
+
+    install_parser = daemon_sub.add_parser("install", help="Install OS user service for persistent daemon launch")
+    _add_daemon_target_args(install_parser)
+    mode_group = install_parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--on-demand",
+        dest="service_mode",
+        action="store_const",
+        const="on-demand",
+        help="Register OS service without auto-starting at login (default)",
+    )
+    mode_group.add_argument(
+        "--on-logon",
+        dest="service_mode",
+        action="store_const",
+        const="on-logon",
+        help="Register OS service and auto-start on user login",
+    )
+    install_parser.set_defaults(service_mode="on-demand")
+
+    uninstall_parser = daemon_sub.add_parser("uninstall", help="Remove installed OS user service")
+    _add_daemon_target_args(uninstall_parser)
 
     # index and rebuild commands
     for command in ("index", "rebuild"):
@@ -271,6 +299,19 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print("Daemon was not running or failed to stop.")
                 return 0
+            elif action == "install":
+                service_status = get_service_manager(settings, host=host, port=port).install(args.service_mode)
+                print(
+                    f"Daemon service installed ({service_status.mode}, {service_status.backend}: {service_status.target})"
+                )
+                return 0
+            elif action == "uninstall":
+                removed = get_service_manager(settings, host=host, port=port).uninstall()
+                if removed:
+                    print("Daemon service removed.")
+                else:
+                    print("Daemon service was not installed.")
+                return 0
             elif action == "status":
                 running = is_daemon_running(port=port, host=host)
                 pid = get_daemon_pid(settings.runtime_dir)
@@ -278,9 +319,16 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Daemon is running on http://{host}:{port}/mcp (PID: {pid})")
                 else:
                     print("Daemon is stopped.")
+                service_status = get_service_manager(settings, host=host, port=port).status()
+                if service_status.installed:
+                    print(
+                        f"Service: installed ({service_status.mode}, {service_status.backend}: {service_status.target})"
+                    )
+                else:
+                    print(f"Service: not installed ({service_status.backend})")
                 return 0 if running else 1
             elif action == "run":
-                run_daemon(settings, host=host, port=port)
+                run_daemon(settings, host=host, port=port, background=args.background)
                 return 0
             else:
                 print(f"Unknown daemon action: {action}", file=sys.stderr)
