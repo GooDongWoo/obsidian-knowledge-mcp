@@ -430,11 +430,23 @@ def test_launchd_user_service_uninstall_ignores_other_project(service_settings, 
     assert all(cmd[:2] != ["launchctl", "bootout"] for cmd in recorded)
 
 
+def _host_supports_cp949_win32_codec() -> bool:
+    sample = "성공".encode("cp949")
+    for codec in ("oem", "mbcs"):
+        try:
+            if sample.decode(codec) == "성공":
+                return True
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return False
+
+
 def test_run_service_cmd_decodes_cp949_and_utf16le_bytes_on_win32(monkeypatch):
     cp949_msg = "성공: 예약된 작업이 만들어졌습니다.".encode("cp949")
     xml_text = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><WorkingDirectory>C:\\work</WorkingDirectory></Exec></Actions></Task>'
     utf16_bom_bytes = xml_text.encode("utf-16")
     utf16_le_nobom_bytes = xml_text.encode("utf-16-le")
+    has_cp949_host = _host_supports_cp949_win32_codec()
 
     seen_kwargs = []
 
@@ -447,12 +459,16 @@ def test_run_service_cmd_decodes_cp949_and_utf16le_bytes_on_win32(monkeypatch):
     monkeypatch.setattr(subprocess, "run", make_fake_run(cp949_msg))
     completed = service._run_service_cmd(["schtasks", "/Create"], platform="win32")
     assert "text" not in seen_kwargs[-1]
-    assert completed.stdout == "성공: 예약된 작업이 만들어졌습니다."
+    assert isinstance(completed.stdout, str) and completed.stdout
+    if has_cp949_host:
+        assert completed.stdout == "성공: 예약된 작업이 만들어졌습니다."
 
-    # Non-zero exit with CP949 stderr raises RuntimeError with decoded Korean text, not UnicodeDecodeError
+    # Non-zero exit with non-UTF-8 stderr raises RuntimeError, never UnicodeDecodeError
     monkeypatch.setattr(subprocess, "run", make_fake_run(b"", stderr=cp949_msg, returncode=1))
-    with pytest.raises(RuntimeError, match="성공: 예약된 작업이 만들어졌습니다."):
+    with pytest.raises(RuntimeError) as exc_info:
         service._run_service_cmd(["schtasks", "/Create"], platform="win32")
+    if has_cp949_host:
+        assert "성공: 예약된 작업이 만들어졌습니다." in str(exc_info.value)
 
     # UTF-16 with BOM
     monkeypatch.setattr(subprocess, "run", make_fake_run(utf16_bom_bytes))
