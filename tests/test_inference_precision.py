@@ -34,7 +34,9 @@ def test_settings_append_precision_preserving_positional_and_replace(tmp_path):
     settings = Settings(tmp_path / "vault", tmp_path / "runtime", Settings.DEFAULT_QDRANT_URL,
                         "collection", Settings.DEFAULT_DENSE_MODEL, "codex")
     assert settings.inference_precision == "auto"
-    assert fields(Settings)[-1].name == "inference_precision"
+    field_names = [item.name for item in fields(Settings)]
+    assert field_names.index("inference_precision") > field_names.index("qdrant_native_storage")
+    assert field_names[-1] == "daemon_idle_timeout_minutes"
     assert replace(settings, inference_precision="float32").inference_precision == "float32"
     assert Settings.from_paths(vault_root=tmp_path / "vault",
                                project_root=tmp_path / "project").inference_precision == "auto"
