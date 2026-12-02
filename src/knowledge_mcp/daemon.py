@@ -28,7 +28,14 @@ def create_application(*args, **kwargs):
     return _create_application(*args, **kwargs)
 
 
-_EVENT_CODES = {"runtime_message", "runtime_stdout", "runtime_stderr", "daemon_starting", "daemon_failed"}
+_EVENT_CODES = {
+    "runtime_message",
+    "runtime_stdout",
+    "runtime_stderr",
+    "daemon_starting",
+    "daemon_failed",
+    "daemon_idle_shutdown",
+}
 
 
 class _EventFormatter(logging.Formatter):
@@ -208,6 +215,7 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_COLLECTION"] = settings.collection_name
     env["KNOWLEDGE_DENSE_MODEL"] = settings.dense_model
     env["KNOWLEDGE_INFERENCE_PRECISION"] = settings.inference_precision
+    env["KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES"] = str(settings.daemon_idle_timeout_minutes)
     env["KNOWLEDGE_DAEMON_BACKGROUND"] = "1"
 
     # The child installs rotating safe streams. An inherited raw file handle
@@ -341,25 +349,112 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
         application = create_daemon_application(settings)
         mcp = application.mcp
 
-        mcp.run(
-            transport="http", host=host, port=port, path="/mcp",
-            host_origin_protection=True, allowed_hosts=[host, "127.0.0.1", "localhost", "[::1]"],
-        )
+        from starlette.middleware import Middleware
+        import threading
+
+        run_kwargs: dict[str, Any] = {
+            "transport": "http",
+            "host": host,
+            "port": port,
+            "path": "/mcp",
+            "host_origin_protection": True,
+            "allowed_hosts": [host, "127.0.0.1", "localhost", "[::1]"],
+        }
+        runtime = getattr(application, "daemon_runtime", None)
+        if isinstance(runtime, _DaemonRuntime):
+            run_kwargs["middleware"] = [Middleware(_IdleActivityMiddleware, runtime=runtime)]
+
+        previous_sigterm = None
+        in_main_thread = threading.current_thread() is threading.main_thread()
+        if in_main_thread:
+            # Uvicorn re-raises SIGTERM after shutdown; ignore it on the main
+            # thread so cleanup_pid() runs and idle shutdown exits with code 0.
+            previous_sigterm = signal.signal(signal.SIGTERM, lambda *_: None)
+        try:
+            mcp.run(**run_kwargs)
+        finally:
+            if in_main_thread and previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
     finally:
         cleanup_pid()
+
+
+class _IdleActivityMiddleware:
+    """Pure ASGI middleware tracking real requests while ignoring /health pings."""
+
+    def __init__(self, app: Any, *, runtime: "_DaemonRuntime") -> None:
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("path") == "/health":
+            await self.app(scope, receive, send)
+            return
+        self.runtime.active_requests += 1
+        self.runtime.record_activity()
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.runtime.active_requests = max(0, self.runtime.active_requests - 1)
+            self.runtime.record_activity()
+
+
+def _request_process_shutdown() -> None:
+    signal.raise_signal(signal.SIGTERM)
 
 
 class _DaemonRuntime:
     """One lifespan, one model set, and one FIFO lock for all sync requests."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        idle_timeout_seconds: float | None = None,
+        idle_poll_interval: float | None = None,
+        on_idle_shutdown: Any = None,
+    ) -> None:
         self.settings = settings
         self.writer = asyncio.Lock()
         self.dependencies_ready = asyncio.Event()
         self.sync_tasks: set[asyncio.Task] = set()
         self.stopping = False
+        self.active_requests = 0
+        self.last_activity = time.monotonic()
+        self.idle_timeout_seconds = (
+            float(settings.daemon_idle_timeout_minutes * 60)
+            if idle_timeout_seconds is None
+            else float(idle_timeout_seconds)
+        )
+        self.idle_poll_interval = (
+            min(30.0, max(0.5, self.idle_timeout_seconds / 4.0))
+            if idle_poll_interval is None and self.idle_timeout_seconds > 0
+            else (idle_poll_interval or 30.0)
+        )
+        self._on_idle_shutdown = _request_process_shutdown if on_idle_shutdown is None else on_idle_shutdown
         self.status = {"state": "starting", "phase": "bootstrap", "last_completed": None,
                        "last_error": None, "last_index": {}}
+
+    def record_activity(self) -> None:
+        self.last_activity = time.monotonic()
+
+    def is_idle(self, now: float | None = None) -> bool:
+        if self.idle_timeout_seconds <= 0 or self.stopping:
+            return False
+        if self.active_requests > 0 or self.sync_tasks:
+            return False
+        if self.status["state"] in {"starting", "indexing"}:
+            return False
+        current = time.monotonic() if now is None else now
+        return (current - self.last_activity) >= self.idle_timeout_seconds
+
+    async def _idle_watchdog(self) -> None:
+        while not self.stopping:
+            await asyncio.sleep(self.idle_poll_interval)
+            if self.is_idle():
+                logging.getLogger(__name__).warning("", extra={"event_code": "daemon_idle_shutdown"})
+                self._on_idle_shutdown()
+                return
 
     async def bootstrap(self) -> None:
         from .cli import _dependencies, ensure_qdrant
@@ -390,6 +485,7 @@ class _DaemonRuntime:
                 finally:
                     self.status["phase"] = "idle"
                 self.application.index_snapshot = await self.application.read_index_status()
+            self.record_activity()
         except asyncio.CancelledError:
             self.status.update(state="error", phase="stopped")
             self.status["last_error"] = self.status["last_error"] or "startup_cancelled"
@@ -440,6 +536,7 @@ class _DaemonRuntime:
                     raise ToolError("Index sync failed; inspect knowledge-index-status.") from None
         finally:
             self.sync_tasks.discard(task)
+            self.record_activity()
 
     async def record_failure(self, code: str) -> None:
         self.application.index_snapshot.update(status="partial", error_code=code)
@@ -454,11 +551,18 @@ class _DaemonRuntime:
     @asynccontextmanager
     async def lifespan(self, mcp):
         bootstrap = asyncio.create_task(self.bootstrap(), name="knowledge-bootstrap")
+        watchdog = (
+            asyncio.create_task(self._idle_watchdog(), name="knowledge-idle-watchdog")
+            if self.idle_timeout_seconds > 0
+            else None
+        )
         try:
             yield
         finally:
             self.stopping = True
             tasks = self.sync_tasks | {bootstrap}
+            if watchdog is not None:
+                tasks.add(watchdog)
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -474,14 +578,26 @@ class _DaemonRuntime:
                         await client.close()
 
 
-def create_daemon_application(settings: Settings):
+def create_daemon_application(
+    settings: Settings,
+    *,
+    idle_timeout_seconds: float | None = None,
+    idle_poll_interval: float | None = None,
+    on_idle_shutdown: Any = None,
+):
     """Register tools/health without touching Qdrant, models or the state DB."""
     from .http_api import register_http_api
 
-    runtime = _DaemonRuntime(settings)
+    runtime = _DaemonRuntime(
+        settings,
+        idle_timeout_seconds=idle_timeout_seconds,
+        idle_poll_interval=idle_poll_interval,
+        on_idle_shutdown=on_idle_shutdown,
+    )
     application = create_application(settings, lifespan=runtime.lifespan)
     runtime.application = application
     application.runtime_status = runtime.status
+    application.daemon_runtime = runtime
 
     @application.mcp.tool(name="knowledge-index-sync", description="Trigger synchronization of the local Vault index.")
     async def knowledge_index_sync(rebuild: bool = False, force_full_hash: bool = False) -> dict[str, Any]:

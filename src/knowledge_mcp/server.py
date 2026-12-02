@@ -24,6 +24,7 @@ class KnowledgeApplication:
     runtime_status: dict[str, Any] | None = None
     indexers: dict[str, Any] = field(default_factory=dict)
     index_snapshot: dict[str, Any] = field(default_factory=dict)
+    daemon_runtime: Any = None
 
     async def find(
         self,

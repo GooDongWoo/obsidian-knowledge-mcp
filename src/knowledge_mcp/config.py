@@ -70,10 +70,13 @@ class Settings:
     qdrant_executable: str | None = None
     qdrant_native_storage: Path | None = None
     inference_precision: str = "auto"
+    daemon_idle_timeout_minutes: int = 0
 
     def __post_init__(self) -> None:
         if self.inference_precision not in ("auto", "float32"):
             raise ValueError("inference_precision must be auto or float32")
+        if type(self.daemon_idle_timeout_minutes) is not int or self.daemon_idle_timeout_minutes < 0:
+            raise ValueError("daemon_idle_timeout_minutes must be a non-negative integer")
         if self.project_root is None:
             object.__setattr__(self, "project_root", self.vault_root / "00_System" / "knowledge-mcp")
         if self.project_root.resolve() == self.vault_root.resolve():
@@ -167,4 +170,5 @@ class Settings:
             onnx_arena_extend_strategy=os.environ.get("KNOWLEDGE_ONNX_ARENA_EXTEND_STRATEGY", "kSameAsRequested"),
             onnx_intra_op_num_threads=int(os.environ.get("KNOWLEDGE_ONNX_INTRA_OP_NUM_THREADS", "4")),
             inference_precision=os.environ.get("KNOWLEDGE_INFERENCE_PRECISION", "auto"),
+            daemon_idle_timeout_minutes=int(os.environ.get("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "0")),
         )
