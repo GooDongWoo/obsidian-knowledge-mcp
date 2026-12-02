@@ -637,3 +637,105 @@ async def test_idle_activity_middleware_tracks_api_but_ignores_health(tmp_path):
     assert seen_active[-1] == ("/api/find", 1)
     assert runtime.active_requests == 0
     assert runtime.last_activity >= initial
+
+
+def test_run_daemon_injects_idle_middleware_and_restores_sigterm_handler(settings, monkeypatch):
+    import knowledge_mcp.daemon as daemon
+    from starlette.middleware import Middleware
+
+    application = daemon.create_daemon_application(settings)
+    captured: dict[str, object] = {}
+
+    def fake_run(**kwargs):
+        captured["kwargs"] = kwargs
+        captured["pid_exists_during_run"] = (settings.runtime_dir / "daemon.pid").is_file()
+        daemon._request_process_shutdown()
+
+    monkeypatch.setattr(application.mcp, "run", fake_run)
+    monkeypatch.setattr(daemon, "create_daemon_application", lambda _: application)
+
+    sentinel_handler = lambda *_: None
+    original_sigterm = signal.signal(signal.SIGTERM, sentinel_handler)
+    try:
+        daemon._run_daemon(settings)
+        assert signal.getsignal(signal.SIGTERM) is sentinel_handler
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+
+    assert captured["pid_exists_during_run"] is True
+    assert not (settings.runtime_dir / "daemon.pid").exists()
+    middleware = captured["kwargs"]["middleware"]
+    assert len(middleware) == 1
+    assert isinstance(middleware[0], Middleware)
+    assert middleware[0].cls is daemon._IdleActivityMiddleware
+    assert middleware[0].kwargs["runtime"] is application.daemon_runtime
+
+
+@pytest.mark.anyio
+async def test_http_app_with_idle_middleware_tracks_api_and_ignores_health(tmp_path, monkeypatch):
+    import asyncio
+    import socket
+    import anyio
+    import httpx2
+    import uvicorn
+    from sse_starlette.sse import AppStatus
+    from starlette.middleware import Middleware
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.state import OperationLog
+    from test_server import FakeStore
+
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary()
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(cli, "_dependencies", lambda _: (FakeStore(), OperationLog(settings.runtime_dir), {"m": Indexer()}))
+
+    application = daemon.create_daemon_application(settings)
+    runtime = application.daemon_runtime
+    app = application.mcp.http_app(
+        path="/mcp",
+        host_origin_protection=True,
+        allowed_hosts=["127.0.0.1", "localhost"],
+        allowed_origins=[],
+        middleware=[Middleware(daemon._IdleActivityMiddleware, runtime=runtime)],
+    )
+
+    AppStatus.disable_automatic_graceful_drain()
+    AppStatus.should_exit = False
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    try:
+        with anyio.fail_after(10):
+            while not server.started or runtime.status["state"] != "ready":
+                if task.done():
+                    await task
+                await anyio.sleep(0.01)
+
+        initial = runtime.last_activity
+        await asyncio.sleep(0.05)
+
+        async with httpx2.AsyncClient() as http:
+            health = await http.get(f"http://127.0.0.1:{port}/health")
+            assert health.status_code == 200
+            assert runtime.last_activity == initial
+            assert runtime.active_requests == 0
+
+            await asyncio.sleep(0.05)
+            status = await http.get(f"http://127.0.0.1:{port}/api/status")
+            assert status.status_code == 200
+            assert status.json()["state"] == "ready"
+            assert runtime.last_activity > initial
+            assert runtime.active_requests == 0
+    finally:
+        server.should_exit = True
+        with anyio.CancelScope(shield=True):
+            await task
+        listener.close()
