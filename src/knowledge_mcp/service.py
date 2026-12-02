@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import getpass
 import os
 from pathlib import Path
 import plistlib
@@ -98,6 +99,25 @@ def _current_uid() -> int:
     return int(getuid()) if callable(getuid) else 0
 
 
+def _current_windows_user() -> str | None:
+    username = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    if username:
+        return f"{domain}\\{username}" if domain else username
+    try:
+        user = getpass.getuser().strip()
+    except Exception:
+        return None
+    return user or None
+
+
+def _resolve_path(path: Path | str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return os.path.abspath(path)
+
+
 def _daemon_python_executable(platform: str) -> str:
     if platform == "win32":
         pythonw = Path(sys.executable).parent / "pythonw.exe"
@@ -190,11 +210,15 @@ class WindowsTaskService(DaemonService):
         mode = _validate_mode(mode)
         exe = xml_escape(_daemon_python_executable("win32"))
         args = xml_escape(subprocess.list2cmdline(_daemon_run_args(self.settings, self.host, self.port)))
-        workdir = xml_escape(str(self.settings.project_root))
+        assert self.settings.project_root is not None
+        workdir = xml_escape(str(self.settings.project_root.resolve()))
+        user_id = _current_windows_user()
+        user_id_tag = f"      <UserId>{xml_escape(user_id)}</UserId>\n" if user_id else ""
         triggers = (
             "  <Triggers>\n"
             "    <LogonTrigger>\n"
             "      <Enabled>true</Enabled>\n"
+            f"{user_id_tag}"
             "    </LogonTrigger>\n"
             "  </Triggers>"
             if mode == "on-logon"
@@ -209,6 +233,7 @@ class WindowsTaskService(DaemonService):
             f"{triggers}\n"
             "  <Principals>\n"
             '    <Principal id="Author">\n'
+            f"{user_id_tag}"
             "      <LogonType>InteractiveToken</LogonType>\n"
             "      <RunLevel>LeastPrivilege</RunLevel>\n"
             "    </Principal>\n"
@@ -291,9 +316,9 @@ class WindowsTaskService(DaemonService):
             return not_installed
         ns = {"t": _TASK_XML_NS}
         workdir = root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns)
-        if not workdir:
+        if not workdir or self.settings.project_root is None:
             return not_installed
-        if os.path.normcase(os.path.abspath(workdir)) != os.path.normcase(str(self.settings.project_dir.resolve())):
+        if os.path.normcase(_resolve_path(workdir)) != os.path.normcase(_resolve_path(self.settings.project_root)):
             return not_installed
         has_logon = root.find("t:Triggers/t:LogonTrigger", ns) is not None
         return ServiceStatus(
@@ -354,8 +379,8 @@ class SystemdUserService(DaemonService):
         return ServiceStatus(installed=True, mode=mode, backend=self.backend, target=str(self.unit_path))
 
     def uninstall(self) -> bool:
-        """Disable and remove the systemd user unit if present."""
-        if not self.unit_path.is_file():
+        """Disable and remove the systemd user unit if installed for this project."""
+        if not self.status().installed:
             return False
         _run_service_cmd(["systemctl", "--user", "disable", "--now", self.unit_name], check=False, platform="linux")
         self.unit_path.unlink(missing_ok=True)
@@ -443,8 +468,8 @@ class LaunchdUserService(DaemonService):
         return ServiceStatus(installed=True, mode=mode, backend=self.backend, target=str(self.plist_path))
 
     def uninstall(self) -> bool:
-        """Bootout and remove the LaunchAgent plist if present."""
-        if not self.plist_path.is_file():
+        """Bootout and remove the LaunchAgent plist if installed for this project."""
+        if not self.status().installed:
             return False
         _run_service_cmd(["launchctl", "bootout", self._domain, str(self.plist_path)], check=False, platform="darwin")
         self.plist_path.unlink(missing_ok=True)

@@ -116,16 +116,20 @@ def test_windows_task_service_xml_and_lifecycle(service_settings, tmp_path, monk
     root = ET.fromstring(on_demand_xml)
     ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
     assert root.find("t:Triggers/t:LogonTrigger", ns) is None
+    principal_user_id = root.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns)
+    assert principal_user_id
     assert root.findtext("t:Settings/t:ExecutionTimeLimit", namespaces=ns) == "PT0S"
     assert root.findtext("t:Settings/t:DisallowStartIfOnBatteries", namespaces=ns) == "false"
     assert root.findtext("t:Settings/t:StopIfGoingOnBatteries", namespaces=ns) == "false"
     assert root.findtext("t:Settings/t:MultipleInstancesPolicy", namespaces=ns) == "IgnoreNew"
     assert root.findtext("t:Actions/t:Exec/t:Command", namespaces=ns).endswith("pythonw.exe")
-    assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == str(service_settings.project_root)
+    assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == str(service_settings.project_root.resolve())
 
     on_logon_xml = mgr.render_xml("on-logon")
     root_logon = ET.fromstring(on_logon_xml)
     assert root_logon.find("t:Triggers/t:LogonTrigger", ns) is not None
+    assert root_logon.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns) == principal_user_id
+    assert root_logon.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns) == principal_user_id
 
     recorded = []
     stored_xml: dict[str, str] = {}
@@ -165,12 +169,77 @@ def test_windows_task_service_ignores_other_project_working_directory(service_se
     other = Settings.from_paths(vault_root=tmp_path / "vault2", project_root=tmp_path / "other_project")
     other_xml = service.get_service_manager(other, platform="win32").render_xml("on-demand")
 
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=other_xml, stderr=""),
-    )
+    recorded = []
+
+    def fake_run(cmd, **kw):
+        recorded.append(cmd)
+        return SimpleNamespace(returncode=0, stdout=other_xml, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
     mgr = service.get_service_manager(service_settings, platform="win32")
     assert mgr.status().installed is False
+    assert mgr.uninstall() is False
+    assert all(cmd[:2] != ["schtasks", "/Delete"] for cmd in recorded)
+
+
+def test_windows_task_service_omits_user_id_when_empty(service_settings, monkeypatch):
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.delenv("USERDOMAIN", raising=False)
+    monkeypatch.setattr(service.getpass, "getuser", lambda: "")
+
+    mgr = service.get_service_manager(service_settings, platform="win32")
+    root = ET.fromstring(mgr.render_xml("on-logon"))
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.find("t:Principals/t:Principal/t:UserId", ns) is None
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", ns) is None
+
+
+def test_windows_task_service_user_id_prefers_domain_and_username(service_settings, monkeypatch):
+    monkeypatch.setenv("USERDOMAIN", "CORP")
+    monkeypatch.setenv("USERNAME", "alice")
+
+    mgr = service.get_service_manager(service_settings, platform="win32")
+    root = ET.fromstring(mgr.render_xml("on-logon"))
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert root.findtext("t:Principals/t:Principal/t:UserId", namespaces=ns) == r"CORP\alice"
+    assert root.findtext("t:Triggers/t:LogonTrigger/t:UserId", namespaces=ns) == r"CORP\alice"
+
+
+def test_windows_task_service_resolves_workdir_symmetrically(service_settings, tmp_path, monkeypatch):
+    unresolved_root = service_settings.project_root / "sub" / ".."
+    unresolved_settings = Settings(
+        vault_root=service_settings.vault_root,
+        runtime_dir=service_settings.runtime_dir,
+        qdrant_url=service_settings.qdrant_url,
+        collection_name=service_settings.collection_name,
+        dense_model=service_settings.dense_model,
+        client_name=service_settings.client_name,
+        project_root=unresolved_root,
+    )
+    mgr = service.get_service_manager(unresolved_settings, platform="win32")
+    rendered = mgr.render_xml("on-demand")
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    assert ET.fromstring(rendered).findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=ns) == str(
+        service_settings.project_root.resolve()
+    )
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=rendered, stderr=""),
+    )
+    assert service.get_service_manager(service_settings, platform="win32").status().installed is True
+
+    expected_root = service_settings.project_root.resolve()
+    real_resolve = Path.resolve
+
+    def flaky_resolve(self, *args, **kwargs):
+        if self == expected_root:
+            raise OSError("simulated resolve error")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+    assert service.get_service_manager(service_settings, platform="win32").status().installed is True
 
 
 def test_systemd_user_service_unit_and_lifecycle(service_settings, tmp_path, monkeypatch):
@@ -255,3 +324,46 @@ def test_launchd_user_service_plist_and_lifecycle(service_settings, tmp_path, mo
     assert mgr.uninstall() is True
     assert not mgr.plist_path.exists()
     assert mgr.status().installed is False
+
+
+def test_systemd_user_service_uninstall_ignores_other_project(service_settings, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    other = Settings.from_paths(vault_root=tmp_path / "vault2", project_root=tmp_path / "other_project")
+    recorded = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: recorded.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    other_mgr = service.get_service_manager(other, port=29999, platform="linux", home_dir=home)
+    other_mgr.install("on-demand")
+    recorded.clear()
+
+    mgr = service.get_service_manager(service_settings, port=29999, platform="linux", home_dir=home)
+    assert mgr.status().installed is False
+    assert mgr.uninstall() is False
+    assert other_mgr.unit_path.is_file()
+    assert all(cmd[:3] != ["systemctl", "--user", "disable"] for cmd in recorded)
+
+
+def test_launchd_user_service_uninstall_ignores_other_project(service_settings, tmp_path, monkeypatch):
+    home = tmp_path / "mac_home"
+    monkeypatch.setattr(service, "_current_uid", lambda: 501)
+    other = Settings.from_paths(vault_root=tmp_path / "vault2", project_root=tmp_path / "other_project")
+    recorded = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: recorded.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    other_mgr = service.get_service_manager(other, platform="darwin", home_dir=home)
+    other_mgr.install("on-demand")
+    recorded.clear()
+
+    mgr = service.get_service_manager(service_settings, platform="darwin", home_dir=home)
+    assert mgr.status().installed is False
+    assert mgr.uninstall() is False
+    assert other_mgr.plist_path.is_file()
+    assert all(cmd[:2] != ["launchctl", "bootout"] for cmd in recorded)
