@@ -197,6 +197,8 @@ FASTMCP_DEPRECATION_WARNINGS=true
 
 No global OpenTelemetry exporter is configured by this project. SDK tracing dependencies alone do not imply remote export; embedding and search remain local.
 
+To customize `document_type` path classification rules for your Vault structure, copy `.knowledge-types.yaml.example` to `.knowledge-types.yaml` (git-ignored). Explicit frontmatter or sidecar YAML `document_type:` still takes precedence, and files matching no rule default to `other`.
+
 ### 4.2 Initial Indexing
 Configure the official Qdrant 1.19.1 executable, then execute the initial index:
 ```powershell
@@ -214,12 +216,24 @@ Manage the shared background daemon using the `daemon` subcommands:
 # Start the background daemon
 .\.venv\Scripts\knowledge-mcp.exe daemon start
 
-# Check status and PID
+# Check status, PID, and OS user service state
 .\.venv\Scripts\knowledge-mcp.exe daemon status
 
 # Stop the daemon (unloads models from memory)
 .\.venv\Scripts\knowledge-mcp.exe daemon stop
+
+# Register a per-user OS service (no admin/root required)
+.\.venv\Scripts\knowledge-mcp.exe daemon install              # default: --on-demand
+.\.venv\Scripts\knowledge-mcp.exe daemon install --on-logon   # auto-start at user login
+
+# Remove the installed OS user service
+.\.venv\Scripts\knowledge-mcp.exe daemon uninstall
 ```
+
+- **Per-User OS Service (`daemon install` / `daemon uninstall`)**: Registers a user-level service without admin/root privileges—**Windows Task Scheduler** (`ObsidianKnowledgeDaemon`), **Linux `systemd --user`** (`obsidian-knowledge-daemon.service`), or **macOS `launchd`** (`com.obsidian-knowledge.daemon.plist`).
+  - `--on-demand` *(default)*: Consumes 0 MB at OS login; on the first `daemon start`, `serve`, `find`, or `sync`, the OS service manager launches the daemon outside the caller's Job Object / cgroup so single-shot AI agent shells cannot kill it on exit.
+  - `--on-logon`: Also starts the daemon automatically when you log in.
+- **Idle Auto-Shutdown (`KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES`)**: Defaults to `0` (disabled; daemon stays resident). Setting a positive integer (e.g., `60`) gracefully shuts down the daemon after that many minutes of inactivity to release RAM/VRAM. Active searches, syncs, and startup bootstrap prevent shutdown, and `/health` pings do not reset the idle timer.
 
 ### 4.4 Direct CLI Queries (Without MCP Registration)
 Both humans and AI agents (including environments where MCP registration is unavailable or restricted) can query, inspect, and sync the running daemon directly via `knowledge-mcp`:
