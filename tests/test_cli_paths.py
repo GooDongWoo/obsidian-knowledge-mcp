@@ -236,7 +236,7 @@ def test_cli_import_keeps_ml_and_mcp_out_of_client_process():
         [
             sys.executable,
             "-c",
-            "import sys, knowledge_mcp.cli, knowledge_mcp.daemon; "
+            "import sys, knowledge_mcp.cli, knowledge_mcp.daemon, knowledge_mcp.service; "
             "heavy = {'torch', 'onnxruntime', 'fastembed', 'sentence_transformers', "
             "'fastmcp', 'mcp', 'pydantic', 'starlette', 'httpx2'}; "
             "loaded = heavy & sys.modules.keys(); "
@@ -457,3 +457,83 @@ def test_cli_find_option_forwarding_and_autostart_timeout(tmp_path, monkeypatch,
     err = capsys.readouterr().err
     assert "timed out" in err
     assert env_clients[-1] == "claude-code"
+
+
+def test_cli_daemon_install_uninstall_and_status_with_service(tmp_path, monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.config import Settings
+    from knowledge_mcp.service import ServiceStatus
+
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+    calls = []
+
+    class FakeService:
+        def __init__(self):
+            self.installed_mode = None
+
+        def install(self, mode="on-demand"):
+            calls.append(("install", mode))
+            self.installed_mode = mode
+            return ServiceStatus(installed=True, mode=mode, backend="windows-task-scheduler", target="ObsidianKnowledgeDaemon")
+
+        def uninstall(self):
+            calls.append(("uninstall",))
+            was_installed = self.installed_mode is not None
+            self.installed_mode = None
+            return was_installed
+
+        def status(self):
+            return ServiceStatus(
+                installed=self.installed_mode is not None,
+                mode=self.installed_mode,
+                backend="windows-task-scheduler",
+                target="ObsidianKnowledgeDaemon",
+            )
+
+    fake_service = FakeService()
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+    monkeypatch.setattr(cli, "get_service_manager", lambda *a, **kw: fake_service)
+    monkeypatch.setattr(cli, "is_daemon_running", lambda **kw: False)
+    monkeypatch.setattr(cli, "get_daemon_pid", lambda _: None)
+
+    assert cli.main(["daemon", "install"]) == 0
+    assert calls[-1] == ("install", "on-demand")
+    assert "on-demand" in capsys.readouterr().out
+
+    assert cli.main(["daemon", "install", "--on-logon"]) == 0
+    assert calls[-1] == ("install", "on-logon")
+    assert "on-logon" in capsys.readouterr().out
+
+    assert cli.main(["daemon", "status"]) == 1
+    out = capsys.readouterr().out
+    assert "Daemon is stopped." in out
+    assert "installed (on-logon" in out
+
+    assert cli.main(["daemon", "uninstall"]) == 0
+    assert calls[-1] == ("uninstall",)
+    assert "removed" in capsys.readouterr().out.lower()
+
+    assert cli.main(["daemon", "status"]) == 1
+    assert "Service: not installed (windows-task-scheduler)" in capsys.readouterr().out
+
+    assert cli.main(["daemon", "uninstall"]) == 0
+    assert "not installed" in capsys.readouterr().out.lower()
+
+
+def test_cli_daemon_run_forwards_background_flag(tmp_path, monkeypatch):
+    from knowledge_mcp import cli
+    from knowledge_mcp.config import Settings
+
+    settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+    recorded = []
+
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+    monkeypatch.setattr(cli, "run_daemon", lambda s, *, host, port, background: recorded.append((s, host, port, background)))
+
+    assert cli.main(["daemon", "run", "--background"]) == 0
+    assert cli.main(["daemon", "run"]) == 0
+    assert recorded == [
+        (settings, cli.DEFAULT_DAEMON_HOST, cli.DEFAULT_DAEMON_PORT, True),
+        (settings, cli.DEFAULT_DAEMON_HOST, cli.DEFAULT_DAEMON_PORT, False),
+    ]
+

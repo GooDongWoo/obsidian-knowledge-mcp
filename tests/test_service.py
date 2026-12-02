@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import plistlib
 from pathlib import Path
 import subprocess
@@ -152,16 +153,24 @@ def test_windows_task_service_xml_and_lifecycle(service_settings, tmp_path, monk
     monkeypatch.setattr(subprocess, "run", fake_run)
 
     assert mgr.status().installed is False
+    assert recorded == []
     st = mgr.install("on-demand")
     assert st == service.ServiceStatus(
         installed=True, mode="on-demand", backend="windows-task-scheduler", target="ObsidianKnowledgeDaemon"
     )
+    assert mgr.marker_path.is_file()
+    marker = json.loads(mgr.marker_path.read_text(encoding="utf-8"))
+    assert marker == {
+        "task_name": "ObsidianKnowledgeDaemon",
+        "project_root": str(service_settings.project_root.resolve()),
+    }
     assert mgr.status().mode == "on-demand"
     mgr.start()
     mgr.stop()
     assert ["schtasks", "/Run", "/TN", "ObsidianKnowledgeDaemon"] in recorded
     assert ["schtasks", "/End", "/TN", "ObsidianKnowledgeDaemon"] in recorded
     assert mgr.uninstall() is True
+    assert not mgr.marker_path.exists()
     assert mgr.status().installed is False
 
 
@@ -177,8 +186,49 @@ def test_windows_task_service_ignores_other_project_working_directory(service_se
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     mgr = service.get_service_manager(service_settings, platform="win32")
+    mgr.marker_path.parent.mkdir(parents=True, exist_ok=True)
+    mgr.marker_path.write_text(
+        json.dumps({"task_name": mgr.task_name, "project_root": str(service_settings.project_root.resolve())}),
+        encoding="utf-8",
+    )
+    assert mgr.status().installed is False
+    assert ["schtasks", "/Query", "/TN", mgr.task_name, "/XML"] in recorded
+    assert mgr.uninstall() is False
+    assert not mgr.marker_path.exists()
+    assert all(cmd[:2] != ["schtasks", "/Delete"] for cmd in recorded)
+
+
+def test_windows_task_service_skips_schtasks_without_marker_and_detects_manual_delete(service_settings, monkeypatch):
+    recorded = []
+    task_present = {"value": True}
+
+    mgr = service.get_service_manager(service_settings, platform="win32")
+    xml_text = mgr.render_xml("on-demand")
+
+    def fake_run(cmd, **kw):
+        recorded.append(cmd)
+        if cmd[:2] == ["schtasks", "/Query"]:
+            if not task_present["value"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+            return SimpleNamespace(returncode=0, stdout=xml_text, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Without marker file, status() must not spawn schtasks.
+    assert mgr.status().installed is False
+    assert recorded == []
+
+    # After install(), marker exists and status() verifies against live schtasks.
+    mgr.install("on-demand")
+    assert mgr.status().installed is True
+    assert any(cmd[:2] == ["schtasks", "/Query"] for cmd in recorded)
+
+    # If the user manually deletes the task in Task Scheduler, status() detects it and uninstall() cleans up marker.
+    task_present["value"] = False
     assert mgr.status().installed is False
     assert mgr.uninstall() is False
+    assert not mgr.marker_path.exists()
     assert all(cmd[:2] != ["schtasks", "/Delete"] for cmd in recorded)
 
 
@@ -228,7 +278,18 @@ def test_windows_task_service_resolves_workdir_symmetrically(service_settings, t
         "run",
         lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=rendered, stderr=""),
     )
-    assert service.get_service_manager(service_settings, platform="win32").status().installed is True
+    target_mgr = service.get_service_manager(service_settings, platform="win32")
+    target_mgr.marker_path.parent.mkdir(parents=True, exist_ok=True)
+    target_mgr.marker_path.write_text(
+        json.dumps(
+            {
+                "task_name": target_mgr.task_name,
+                "project_root": str(service_settings.project_root.resolve()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert target_mgr.status().installed is True
 
     expected_root = service_settings.project_root.resolve()
     real_resolve = Path.resolve

@@ -18,7 +18,7 @@ from typing import Any
 import urllib.request
 
 from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, Settings
-from .service import spawn_detached
+from .service import get_service_manager, spawn_detached
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
 
 
@@ -162,9 +162,24 @@ def start_daemon_process(
 
 
 def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: float) -> int:
-
     settings.runtime_dir.mkdir(parents=True, exist_ok=True)
     log_path = settings.runtime_dir / "daemon.log"
+
+    service = get_service_manager(settings, host=host, port=port)
+    if service.status().installed:
+        try:
+            service.start()
+        except Exception:
+            pass
+        else:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if is_daemon_running(port=port, host=host):
+                    return get_daemon_pid(settings.runtime_dir) or 0
+                time.sleep(0.5)
+            raise TimeoutError(
+                f"Daemon service did not become healthy within {timeout} seconds on http://{host}:{port}/mcp"
+            )
 
     python_exe = sys.executable
     if sys.platform == "win32":
@@ -178,6 +193,7 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
         "knowledge_mcp.cli",
         "daemon",
         "run",
+        "--background",
         "--host",
         host,
         "--port",
@@ -247,6 +263,13 @@ def stop_daemon_process(
     if settings is None:
         settings = Settings.from_env("codex")
 
+    service = get_service_manager(settings, host=host, port=port)
+    if service.status().installed:
+        try:
+            service.stop()
+        except Exception:
+            pass
+
     pid = get_daemon_pid(settings.runtime_dir)
     if pid is not None:
         try:
@@ -277,8 +300,19 @@ def stop_daemon_process(
     return not is_daemon_running(port=port, host=host)
 
 
-def run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int = DEFAULT_DAEMON_PORT) -> None:
-    with daemon_logging(settings.runtime_dir, console=os.environ.get("KNOWLEDGE_DAEMON_BACKGROUND") != "1"):
+def run_daemon(
+    settings: Settings,
+    host: str = DEFAULT_DAEMON_HOST,
+    port: int = DEFAULT_DAEMON_PORT,
+    *,
+    background: bool = False,
+) -> None:
+    use_console = (
+        not background
+        and os.environ.get("KNOWLEDGE_DAEMON_BACKGROUND") != "1"
+        and sys.stderr is not None
+    )
+    with daemon_logging(settings.runtime_dir, console=use_console):
         try:
             logging.getLogger(__name__).warning("", extra={"event_code": "daemon_starting"})
             _run_daemon(settings, host, port)
