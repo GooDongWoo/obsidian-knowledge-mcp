@@ -123,6 +123,8 @@ FASTMCP_DEPRECATION_WARNINGS=true
 
 프로젝트는 global OpenTelemetry exporter를 구성하지 않습니다. SDK tracing 의존성의 설치 자체가 원격 export를 의미하지 않으며, 노트 임베딩과 검색은 로컬에서 처리됩니다.
 
+개인 Vault 폴더 구조에 맞게 `document_type` 자동 분류 규칙을 쓰려면 `.knowledge-types.yaml.example`을 프로젝트 루트의 `.knowledge-types.yaml`(Git 추적 제외)로 복사해 수정하세요. 문서 frontmatter 또는 sidecar YAML의 명시적 `document_type:` 키가 항상 우선하며, 규칙에 매칭되지 않은 파일은 `other`로 분류됩니다.
+
 ### 2.3 PyTorch 추론 정밀도와 기존 인덱스 전환
 
 `KNOWLEDGE_INFERENCE_PRECISION`은 `auto`(기본) 또는 `float32`만 허용합니다. `auto`는 CUDA 임베딩·리랭커를 BF16으로, CPU에서는 둘 다 FP32로 로드합니다. `float32`는 두 모델의 공통 복귀 설정입니다. CUDA의 native BF16 지원을 확인하지 못하면 임베딩 초기화가 실패합니다. 리랭커는 기존 방식대로 CUDA 초기화 실패 시 CPU 생성 1회를 재시도하고 FP32로 실행합니다. 필요하면 공통 `float32`를 선택하세요. FastEmbed/ONNX·BM25·Qdrant 저장 dtype은 바꾸지 않으며 모든 연산 커널이 BF16이라고 보장하지 않습니다.
@@ -164,7 +166,7 @@ CPU 질의로 BF16 컬렉션을 읽는 것은 제한된 실검증을 통과했�
 여러 AI 에이전트가 동시에 접근할 수 있도록 단일 백그라운드 서버를 관리합니다.
 
 ```powershell
-# 데몬 상태 및 PID 확인
+# 데몬 상태, PID 및 OS 사용자 서비스 등록 상태 확인
 & $mcp daemon status
 
 # 데몬 백그라운드 시작 (HTTP 먼저 오픈 → Qdrant 확인·모델 로딩·1회 동기화)
@@ -173,9 +175,22 @@ CPU 질의로 BF16 컬렉션을 읽는 것은 제한된 실검증을 통과했�
 # 데몬 중지 (메모리 완전 해제)
 & $mcp daemon stop
 
+# OS 사용자 서비스 등록 (관리자/root 권한 불필요)
+& $mcp daemon install              # 기본: --on-demand (로그인 시 0 MB, 첫 호출 시 기동)
+& $mcp daemon install --on-logon   # 선택: 사용자 로그인 시 자동 기동 포함
+
+# OS 사용자 서비스 등록 해제
+& $mcp daemon uninstall
+
 # 데몬 포그라운드 실행 (디버깅 및 실시간 로그 확인용)
 & $mcp daemon run --port 28765
 ```
+
+- **OS 사용자 서비스 등록 (`daemon install` / `daemon uninstall`)**: 관리자/root 권한 없이 **Windows 작업 스케줄러**(`ObsidianKnowledgeDaemon`), **Linux `systemd --user`**(`obsidian-knowledge-daemon.service`), **macOS `launchd`**(`com.obsidian-knowledge.daemon.plist`)에 사용자 단위 서비스를 등록·해제합니다.
+  - `--on-demand` *(기본값)*: OS 로그인 시 메모리를 점유하지 않으며(0 MB), 첫 `daemon start`, `serve`, `find`, `sync` 호출 시 OS 서비스 매니저가 데몬을 기동합니다.
+  - `--on-logon`: 사용자 로그인 시 데몬을 자동 시작합니다.
+  - **Windows 에이전트 단발성 셸 Job Object 종료 회피**: AI 에이전트가 단발성 셸(`powershell`/`cmd`)에서 `find`·`sync`·`daemon start`를 호출할 때 셸이 끝나면 Windows Job Object가 자식 프로세스를 함께 종료할 수 있습니다. `daemon install`을 등록해 두면 작업 스케줄러가 호출자 Job Object(또는 Linux/macOS cgroup) 밖에서 데몬을 기동하므로 셸 종료 후에도 데몬이 유지됩니다.
+- **유휴 자동 종료 (`KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES`)**: 기본값은 `0`(비활성, 데몬 상시 상주)입니다. 양의 정수(분 단위, 예: `60`)를 `.env`에 설정하면 해당 시간 동안 검색/동기화 요청이 없을 때 데몬을 정상 종료해 RAM/VRAM을 회수합니다. `bootstrap`·`sync`·진행 중 요청이 있을 때는 절대 종료하지 않으며, `/health` 호출은 유휴 타이머를 리셋하지 않습니다.
 
 MCP endpoint는 `http://127.0.0.1:28765/mcp`, 프로세스 health endpoint는 `http://127.0.0.1:28765/health`입니다. `/health` 성공만으로 protocol 동작을 확인할 수는 없으므로 discovery, 도구 목록, 검색도 확인하세요.
 

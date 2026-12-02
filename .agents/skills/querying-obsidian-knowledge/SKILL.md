@@ -21,6 +21,7 @@ The invocation method for `obsidian_knowledge` tools depends on the AI client an
 - **CLI Direct Mode (No-MCP / Corporate Policy Environments)**:
   - When `obsidian_knowledge` MCP is not registered or is restricted by corporate policy, invoke `knowledge-mcp find`, `knowledge-mcp status`, and `knowledge-mcp sync` directly via shell (`knowledge-mcp` / `.venv\Scripts\knowledge-mcp.exe`) instead of falling back to plain grep or PowerShell keyword search.
   - Default `stdout` returns MCP-parity JSON (`{"result": [...]}` for `find`), while daemon startup/readiness progress and errors go to `stderr`. An already-running daemon (`127.0.0.1:28765`) requires no `KNOWLEDGE_VAULT_ROOT` env var in the caller shell.
+  - If the daemon exits after single-shot agent shell commands on Windows (due to caller Job Object termination), install the per-user OS service once (`knowledge-mcp daemon install`, default `--on-demand`) so the OS service manager launches the daemon outside the caller job/cgroup.
   - Exit codes: `0` success, `1` general/validation/execution error or partial `sync` failure, `2` daemon not running, `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` readiness wait (`--wait-timeout`) or HTTP request (`--timeout`) timeout.
 - ⚠️ **No Early Fallback**:
   - Do not mistakenly conclude "the tool does not exist" simply because it is not directly visible in the function list (such as in Antigravity environments) or because MCP is unregistered, and bypass it with PowerShell/grep keyword search.
