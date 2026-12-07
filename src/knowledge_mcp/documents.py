@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 import os
 from pathlib import Path
 import re
@@ -16,38 +16,22 @@ from pypdf import PdfReader
 import yaml
 
 from .config import Settings, _load_env_file
+from .vault_config import (
+    ChunkingConfig,
+    EmbeddingPrefixConfig,
+    MarkdownConfig,
+    MetadataConfig,
+    MetadataFieldsConfig,
+    TypesConfig,
+    VaultConfig,
+)
 
 
+# Retained temporarily until Task 5 updates search.py to use VaultConfig.metadata.tzinfo.
 SEOUL = timezone(timedelta(hours=9))
 SOURCE_SUFFIXES = {".md", ".txt", ".pdf"}
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_LEADING_HEADING_DECORATION = re.compile(
-    r"^(?:\d+(?:\.\d+)*\.?\s*|[🔗🧭📚🛑📊📝💼🎓\ufe0f]+\s*)"
-)
-_TRAILING_LINKS_SUFFIX = re.compile(r"\s*\((?:Links|Quick Links)\)\s*$", re.IGNORECASE)
-RELATED_SECTION_HEADINGS = frozenset(
-    {
-        "연결된 지식",
-        "연결",
-        "연결된 허브",
-        "관련 기록 및 문서",
-        "관련 기록",
-        "관련 기록과 근거",
-        "관련 문서",
-        "관련 지식",
-        "관련 경험",
-        "관련 확장",
-        "상위 및 관련 문서 바로가기",
-        "시작 위치 및 관련 문서",
-        "함께 읽기",
-        "원기록",
-        "원기록 링크",
-        "출처와 연결",
-        "근거와 연결",
-        "기준 문서",
-    }
-)
 MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024
 
 
@@ -102,15 +86,17 @@ class Chunk:
 
 def discover_sources(settings: Settings) -> list[Path]:
     """Return readable, supported files inside the Vault and outside ignores."""
+    vault_cfg = settings.vault_config or VaultConfig.default()
+    discovery = vault_cfg.discovery
     root = settings.vault_root.resolve()
     spec = _ignore_spec(settings.project_root)
     sources: list[Path] = []
     for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
+        if not path.is_file() or path.suffix.lower() not in discovery.extensions:
             continue
         try:
             resolved = path.resolve(strict=True)
-            if resolved.stat().st_size > MAX_FILE_SIZE_BYTES:
+            if resolved.stat().st_size > discovery.max_file_size_bytes:
                 continue
             relative = resolved.relative_to(root)
             with resolved.open("rb"):
@@ -124,21 +110,25 @@ def discover_sources(settings: Settings) -> list[Path]:
 
 def parse_source(path: Path, settings: Settings) -> SourceDocument:
     """Parse one supported source without allowing it to escape the Vault."""
+    vault_cfg = settings.vault_config or VaultConfig.default()
+    discovery = vault_cfg.discovery
+    types_cfg = vault_cfg.types
+    markdown_cfg = vault_cfg.markdown
+    metadata_cfg = vault_cfg.metadata
+
     root = settings.vault_root.resolve()
     resolved = path.resolve(strict=True)
     try:
         relative = resolved.relative_to(root)
     except ValueError as exc:
         raise ValueError("source path must be inside the Vault") from exc
-    if resolved.suffix.lower() not in SOURCE_SUFFIXES:
+    if resolved.suffix.lower() not in discovery.extensions:
         raise ValueError(f"unsupported source type: {resolved.suffix}")
 
     file_type = resolved.suffix.lower().lstrip(".")
-    if resolved.stat().st_size > MAX_FILE_SIZE_BYTES:
-        document_type, document_type_source = _document_type(
-            {}, "fallback", relative.as_posix(), settings.project_root
-        )
-        created_at, modified_at = _dates(resolved, {}, root, relative)
+    if resolved.stat().st_size > discovery.max_file_size_bytes:
+        document_type, document_type_source = types_cfg.classify(relative.as_posix())
+        created_at, modified_at = _dates(resolved, {}, root, relative, metadata_cfg)
         return SourceDocument(
             path=resolved,
             source_path=relative.as_posix(),
@@ -146,12 +136,12 @@ def parse_source(path: Path, settings: Settings) -> SourceDocument:
             document_type=document_type,
             document_type_source=document_type_source,
             file_type=file_type,
-            security_level="public",
+            security_level=metadata_cfg.security.default,
             created_at=created_at,
             modified_at=modified_at,
             sections=(),
             status="skipped_large_file",
-            error="file size exceeds 30MB limit",
+            error=f"file size exceeds {discovery.max_file_size_mb:g}MB limit",
         )
 
     raw_text = ""
@@ -163,16 +153,18 @@ def parse_source(path: Path, settings: Settings) -> SourceDocument:
     if file_type == "md":
         raw_text = resolved.read_text(encoding="utf-8")
         metadata, body_start = _frontmatter(raw_text)
-        sections, related_links_lines = _markdown_sections(raw_text.splitlines(), body_start)
+        sections, related_links_lines = _markdown_sections(
+            raw_text.splitlines(), body_start, markdown_cfg
+        )
         metadata_source = "frontmatter"
 
     elif file_type == "txt":
         raw_text = resolved.read_text(encoding="utf-8")
-        metadata = _sidecar_metadata(resolved)
+        metadata = _sidecar_metadata(resolved, metadata_cfg.sidecar_suffix)
         sections = _text_sections(raw_text.splitlines())
         metadata_source = "sidecar"
     else:
-        metadata = _sidecar_metadata(resolved)
+        metadata = _sidecar_metadata(resolved, metadata_cfg.sidecar_suffix)
         metadata_source = "sidecar"
         try:
             sections = _pdf_sections(resolved)
@@ -184,11 +176,16 @@ def parse_source(path: Path, settings: Settings) -> SourceDocument:
             status = "skipped_no_text"
 
     document_type, document_type_source = _document_type(
-        metadata, metadata_source, relative.as_posix(), settings.project_root
+        metadata,
+        metadata_source,
+        relative.as_posix(),
+        types_cfg,
+        metadata_cfg.fields,
     )
-    security_level = _security_level(metadata)
-    created_at, modified_at = _dates(resolved, metadata, root, relative)
-    title = str(metadata.get("title") or resolved.stem)
+    security_level = _security_level(metadata, metadata_cfg)
+    created_at, modified_at = _dates(resolved, metadata, root, relative, metadata_cfg)
+    raw_title = metadata_cfg.fields.first_value(metadata, "title")
+    title = str(raw_title) if raw_title is not None else resolved.stem
     return SourceDocument(
         path=resolved,
         source_path=relative.as_posix(),
@@ -209,28 +206,47 @@ def parse_source(path: Path, settings: Settings) -> SourceDocument:
 def chunk_document(
     document: SourceDocument,
     tokenizer: Any,
-    max_tokens: int = 400,
-    overlap_tokens: int = 60,
+    max_tokens: int | None = None,
+    overlap_tokens: int | None = None,
+    *,
+    chunking_config: ChunkingConfig | None = None,
 ) -> list[Chunk]:
     """Split document text at section boundaries before token windows."""
-    if max_tokens < 1 or overlap_tokens < 0 or overlap_tokens >= max_tokens:
+    cfg = chunking_config or ChunkingConfig()
+    eff_max = cfg.max_tokens if max_tokens is None else max_tokens
+    eff_overlap = cfg.overlap_tokens if overlap_tokens is None else overlap_tokens
+    if eff_max < 1 or eff_overlap < 0 or eff_overlap >= eff_max:
         raise ValueError("require max_tokens > overlap_tokens >= 0")
     chunks: list[Chunk] = []
-    groups = _section_groups(document.sections, tokenizer, max_tokens, document.file_type)
+    groups = _section_groups(
+        document.sections,
+        tokenizer,
+        eff_max,
+        document.file_type,
+        merge_same_heading=cfg.merge_same_heading,
+    )
     for group in groups:
         prefix, content_max_tokens = _embedding_prefix(
-            tokenizer, document.title, group.heading_path, max_tokens
+            tokenizer,
+            document.title,
+            group.heading_path,
+            eff_max,
+            prefix_config=cfg.embedding_prefix,
         )
-        effective_overlap = min(overlap_tokens, content_max_tokens - 1)
+        effective_overlap = min(eff_overlap, content_max_tokens - 1)
         tokens = list(tokenizer.encode(group.text))
         for start in range(0, len(tokens), content_max_tokens - effective_overlap):
             end = min(start + content_max_tokens, len(tokens))
-            text = group.text if start == 0 and end == len(tokens) else _decode(tokenizer, tokens[start:end])
+            text = (
+                group.text
+                if start == 0 and end == len(tokens)
+                else _decode(tokenizer, tokens[start:end])
+            )
             chunks.append(
                 Chunk(
                     source_path=document.source_path,
                     document=text,
-                    embedding_text=_embedding_text(tokenizer, prefix, text, max_tokens),
+                    embedding_text=_embedding_text(tokenizer, prefix, text, eff_max),
                     chunk_index=len(chunks),
                     document_type=document.document_type,
                     document_type_source=document.document_type_source,
@@ -290,8 +306,8 @@ def _frontmatter(text: str) -> tuple[dict[str, Any], int]:
     return {}, 0
 
 
-def _sidecar_metadata(path: Path) -> dict[str, Any]:
-    sidecar = path.with_name(path.name + ".meta.yaml")
+def _sidecar_metadata(path: Path, sidecar_suffix: str = ".meta.yaml") -> dict[str, Any]:
+    sidecar = path.with_name(path.name + sidecar_suffix)
     if not sidecar.is_file():
         return {}
     loaded = yaml.safe_load(sidecar.read_text(encoding="utf-8")) or {}
@@ -300,18 +316,15 @@ def _sidecar_metadata(path: Path) -> dict[str, Any]:
     return loaded
 
 
-def _normalize_heading_title(heading: str) -> str:
-    """Normalize section heading titles for deterministic related-links matching."""
-    text = heading.strip()
-    while text:
-        updated = _LEADING_HEADING_DECORATION.sub("", text).lstrip()
-        if updated == text:
-            break
-        text = updated
-    return _TRAILING_LINKS_SUFFIX.sub("", text).strip()
+def _markdown_sections(
+    lines: list[str],
+    body_start: int,
+    markdown_cfg: MarkdownConfig | None = None,
+) -> tuple[tuple[Section, ...], str | None]:
+    cfg = markdown_cfg or MarkdownConfig()
+    code_blocks_cfg = cfg.code_blocks
+    related_cfg = cfg.related_sections
 
-
-def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section, ...], str | None]:
     headings: list[str] = []
     sections: list[Section] = []
     span_sections: list[Section] = []
@@ -324,6 +337,7 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
     fence_len = 0
     fence_lang = ""
     fence_start = 0
+    fence_excluded = True
 
     ignored_related_level: int | None = None
     related_start: int | None = None
@@ -346,7 +360,12 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
                 replace(section, code_blocks=blocks) if blocks else section
                 for section in span_sections
             )
-        elif blocks and headings and current_heading_line is not None:
+        elif (
+            code_blocks_cfg.preserve_code_only_heading
+            and blocks
+            and headings
+            and current_heading_line is not None
+        ):
             sections.append(
                 Section(
                     headings[-1],
@@ -376,15 +395,19 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
             continue
 
         if fence_char is not None:
-            if ignored_related_level is not None and line.strip():
-                related_last_nonempty = line_number
+            if ignored_related_level is not None:
+                if line.strip():
+                    related_last_nonempty = line_number
+            elif not fence_excluded:
+                paragraph.append(line)
             if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
-                if ignored_related_level is None:
+                if ignored_related_level is None and fence_excluded:
                     span_code_blocks.append(format_fence(line_number))
                 fence_char = None
                 fence_len = 0
                 fence_lang = ""
                 fence_start = 0
+                fence_excluded = True
             continue
 
         fence_match = FENCE_OPEN.match(line)
@@ -392,15 +415,20 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
             marker, rest = fence_match.group(1), fence_match.group(2)
             # Backtick fences cannot carry backticks in the info string per CommonMark.
             if marker[0] != "`" or "`" not in rest:
-                if ignored_related_level is None:
-                    flush_paragraph(line_number - 1)
-                else:
-                    related_last_nonempty = line_number
                 fence_char = marker[0]
                 fence_len = len(marker)
                 tokens = rest.strip().split()
                 fence_lang = tokens[0] if tokens else ""
                 fence_start = line_number
+                fence_excluded = code_blocks_cfg.should_exclude(fence_lang)
+                if ignored_related_level is not None:
+                    related_last_nonempty = line_number
+                elif fence_excluded:
+                    flush_paragraph(line_number - 1)
+                else:
+                    if start_line is None:
+                        start_line = line_number
+                    paragraph.append(line)
                 continue
 
         match = HEADING.match(line)
@@ -415,7 +443,7 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
         if match:
             flush_span(line_number - 1)
             level, heading = len(match.group(1)), match.group(2).strip()
-            if _normalize_heading_title(heading) in RELATED_SECTION_HEADINGS:
+            if related_cfg.is_related_heading(heading):
                 ignored_related_level = level
                 related_start = line_number
                 related_last_nonempty = line_number
@@ -429,7 +457,7 @@ def _markdown_sections(lines: list[str], body_start: int) -> tuple[tuple[Section
         else:
             flush_paragraph(line_number - 1)
 
-    if fence_char is not None and ignored_related_level is None:
+    if fence_char is not None and ignored_related_level is None and fence_excluded:
         span_code_blocks.append(format_fence(len(lines)))
     if ignored_related_level is not None:
         close_ignored_related()
@@ -475,40 +503,75 @@ def _pdf_sections(path: Path) -> tuple[Section, ...]:
 
 
 def _document_type(
-    metadata: dict[str, Any], metadata_source: str, relative_path: str, root: Path
+    metadata: dict[str, Any],
+    metadata_source: str,
+    relative_path: str,
+    types_cfg: TypesConfig,
+    fields_cfg: MetadataFieldsConfig,
 ) -> tuple[str, str]:
-    explicit = metadata.get("document_type")
-    if explicit:
+    explicit = fields_cfg.first_value(metadata, "document_type")
+    if explicit is not None:
         return str(explicit), metadata_source
-    types_file = root / ".knowledge-types.yaml"
-    if types_file.is_file():
-        config = yaml.safe_load(types_file.read_text(encoding="utf-8")) or {}
-        for name, details in (config.get("types") or {}).items():
-            for pattern in (details or {}).get("paths", []):
-                if pathspec.PathSpec.from_lines("gitwildmatch", [pattern]).match_file(relative_path):
-                    return str(name), "path_rule"
-    return "other", "fallback"
+    return types_cfg.classify(relative_path)
 
 
-def _security_level(metadata: dict[str, Any]) -> str:
-    value = metadata.get("security", "public")
-    if not isinstance(value, str) or value not in {"public", "private"}:
-        raise ValueError(f"unknown security level: {value!r}")
-    return value
+def _security_level(metadata: dict[str, Any], metadata_cfg: MetadataConfig) -> str:
+    # Check key presence and non-None explicitly so "" or invalid non-strings still hit resolve().
+    for key in metadata_cfg.fields.security:
+        if key in metadata and metadata[key] is not None:
+            return metadata_cfg.security.resolve(metadata[key])
+    return metadata_cfg.security.default
 
 
-def _dates(path: Path, metadata: dict[str, Any], root: Path, relative: Path) -> tuple[str, str]:
-    git_dates = _git_dates(root, relative)
-    stat = path.stat()
-    created = _normalise_date(metadata.get("created_at"))
-    modified = _normalise_date(metadata.get("modified_at"))
-    return (
-        created or git_dates[0] or _normalise_date(datetime.fromtimestamp(stat.st_ctime, SEOUL)),
-        modified or git_dates[1] or _normalise_date(datetime.fromtimestamp(stat.st_mtime, SEOUL)),
-    )
+def _dates(
+    path: Path,
+    metadata: dict[str, Any],
+    root: Path,
+    relative: Path,
+    metadata_cfg: MetadataConfig,
+) -> tuple[str, str]:
+    tz = metadata_cfg.tzinfo
+    created: str | None = None
+    modified: str | None = None
+
+    def fill_from_filesystem() -> None:
+        nonlocal created, modified
+        stat = path.stat()
+        if created is None:
+            created = _normalise_date(datetime.fromtimestamp(stat.st_ctime, tz), tz)
+        if modified is None:
+            modified = _normalise_date(datetime.fromtimestamp(stat.st_mtime, tz), tz)
+
+    for source in metadata_cfg.date_sources:
+        if created is not None and modified is not None:
+            break
+        if source == "frontmatter":
+            if created is None:
+                created = _normalise_date(
+                    metadata_cfg.fields.first_value(metadata, "created_at"), tz
+                )
+            if modified is None:
+                modified = _normalise_date(
+                    metadata_cfg.fields.first_value(metadata, "modified_at"), tz
+                )
+        elif source == "git":
+            if created is None or modified is None:
+                git_created, git_modified = _git_dates(root, relative, tz)
+                if created is None:
+                    created = git_created
+                if modified is None:
+                    modified = git_modified
+        elif source == "filesystem":
+            fill_from_filesystem()
+
+    if created is None or modified is None:
+        fill_from_filesystem()
+
+    assert created is not None and modified is not None
+    return created, modified
 
 
-def _git_dates(root: Path, relative: Path) -> tuple[str | None, str | None]:
+def _git_dates(root: Path, relative: Path, tz: tzinfo) -> tuple[str | None, str | None]:
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         completed = subprocess.run(
@@ -521,11 +584,11 @@ def _git_dates(root: Path, relative: Path) -> tuple[str | None, str | None]:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None, None
-    dates = [_normalise_date(item) for item in completed.stdout.splitlines() if item]
+    dates = [_normalise_date(item, tz) for item in completed.stdout.splitlines() if item]
     return (dates[-1], dates[0]) if dates else (None, None)
 
 
-def _normalise_date(value: Any) -> str | None:
+def _normalise_date(value: Any, tz: tzinfo) -> str | None:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
@@ -536,8 +599,8 @@ def _normalise_date(value: Any) -> str | None:
         raw = str(value).replace("Z", "+00:00")
         parsed = datetime.fromisoformat(raw)
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=SEOUL)
-    return parsed.astimezone(SEOUL).isoformat(timespec="seconds")
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed.astimezone(tz).isoformat(timespec="seconds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -552,12 +615,18 @@ class _SectionGroup:
 
 
 def _section_groups(
-    sections: tuple[Section, ...], tokenizer: Any, max_tokens: int, file_type: str
+    sections: tuple[Section, ...],
+    tokenizer: Any,
+    max_tokens: int,
+    file_type: str,
+    *,
+    merge_same_heading: bool = True,
 ) -> list[_SectionGroup]:
     groups: list[_SectionGroup] = []
     for section in sections:
         if (
-            groups
+            merge_same_heading
+            and groups
             and file_type != "pdf"
             and groups[-1].heading_path == section.heading_path
             and len(tokenizer.encode(groups[-1].text)) + len(tokenizer.encode(section.text)) <= max_tokens
@@ -594,9 +663,24 @@ def _decode(tokenizer: Any, tokens: list[Any]) -> str:
 
 
 def _embedding_prefix(
-    tokenizer: Any, title: str, heading_path: tuple[str, ...], max_tokens: int
+    tokenizer: Any,
+    title: str,
+    heading_path: tuple[str, ...],
+    max_tokens: int,
+    *,
+    prefix_config: EmbeddingPrefixConfig | None = None,
 ) -> tuple[str, int]:
-    prefix = "\n".join(part for part in (title, " > ".join(heading_path)) if part)
+    cfg = prefix_config or EmbeddingPrefixConfig()
+    if not cfg.enabled:
+        return "", max_tokens
+    parts: list[str] = []
+    if cfg.include_title and title:
+        parts.append(title)
+    if cfg.include_headings and heading_path:
+        parts.append(cfg.heading_separator.join(heading_path))
+    prefix = "\n".join(parts)
+    if not prefix:
+        return "", max_tokens
     prefix_tokens = list(tokenizer.encode(prefix))
     reserved = min(len(prefix_tokens), max_tokens - 1)
     if reserved < len(prefix_tokens):
