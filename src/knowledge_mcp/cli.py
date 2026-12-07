@@ -282,10 +282,14 @@ def main(argv: list[str] | None = None) -> int:
             print(daemon_client.format_sync_text(result) if args.text else daemon_client.format_json(result))
             return daemon_client.EXIT_OK if daemon_client.sync_succeeded(result) else daemon_client.EXIT_ERROR
 
-        settings = Settings.from_env(client_name)
+        daemon_action = (getattr(args, "daemon_action", None) or "status") if command == "daemon" else None
+        if command == "daemon" and daemon_action in {"stop", "status", "uninstall"}:
+            settings = Settings.from_env(client_name, load_vault_config=False)
+        else:
+            settings = Settings.from_env(client_name)
 
         if command == "daemon":
-            action = getattr(args, "daemon_action", None) or "status"
+            action = daemon_action
             if action == "start":
                 if is_daemon_running(port=port, host=host):
                     pid = get_daemon_pid(settings.runtime_dir)

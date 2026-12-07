@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +11,6 @@ from knowledge_mcp.documents import chunk_document, discover_sources, parse_sour
 from knowledge_mcp.vault_config import (
     ChunkingConfig,
     EmbeddingPrefixConfig,
-    VaultConfig,
 )
 
 

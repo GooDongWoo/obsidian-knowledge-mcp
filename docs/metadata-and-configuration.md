@@ -138,7 +138,7 @@ Private/Confidential/
 ```yaml
 discovery:
   extensions: [".md", ".txt", ".pdf"]  # [".md", ".txt", ".pdf"] 중 비어 있지 않은 부분집합
-  max_file_size_mb: 30                 # 양수(MB). 초과 파일은 에러 대신 skipped_large_file로 스킵
+  max_file_size_mb: 30                 # 양수(MB). discover_sources()가 파싱 전 제외하며, 직접 parse_source() 등에서는 skipped_large_file로 스킵
 ```
 
 #### 2) `types` (문서 유형 자동 분류)
@@ -226,5 +226,5 @@ retrieval:
 
 ## 5. 파일 크기 상한 정책
 
-- 시스템 안정성 및 VRAM/메모리 고갈 방지를 위해 `.knowledge.yaml`의 `discovery.max_file_size_mb`(기본 **30MB**)를 초과하는 파일은 색인 대상에서 자동으로 제외됩니다.
-- 대용량 파일은 인덱싱 시 `skipped_large_file`로 기록되며, 에러가 아닌 정상 스킵 처리됩니다.
+- 시스템 안정성 및 VRAM/메모리 고갈 방지를 위해 `.knowledge.yaml`의 `discovery.max_file_size_mb`(기본 **30MB**)를 초과하는 파일은 `discover_sources()` 단계에서 파싱 전에 색인 대상에서 자동으로 제외됩니다.
+- `parse_source()`를 직접 호출하거나 탐색 이후 파일 크기가 상한을 초과한 대용량 파일은 에러 대신 `skipped_large_file`로 기록되어 정상 스킵 처리됩니다.

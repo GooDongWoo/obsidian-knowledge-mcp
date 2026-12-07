@@ -336,7 +336,7 @@ Obsidian Vault에서 밀집 벡터(`BGE-m3-ko`)와 희소 BM25를 결합한 하�
 
 리랭크 기본값은 `true`입니다. 명시적 `false`는 RRF 순서를 보존하며 검색 중 리랭커를 로드하지 않습니다. CUDA를 사용할 수 없으면 CPU를 선택하고, CUDA 모델 초기화가 실패하면 CPU 초기화를 한 번 시도합니다. CPU 리랭크 성공도 `rerank_applied=true`입니다.
 
-초기화·추론·점수 검증 실패 시 기존 RRF 순서와 점수를 반환합니다. 각 결과의 `rerank_requested`, `rerank_applied`, `rerank_error`로 요청과 실제 적용을 구분합니다. 실패 코드는 각각 `reranker_init_failed`, `reranker_inference_failed`, `reranker_invalid_scores`이며 성공이나 명시적 false에는 오류 코드가 없습니다. 초기화 실패는 리랭커 인스턴스에 보존되므로 재초기화하려면 데몬을 재시작하세요. 추론·점수 실패는 다음 검색에서 다시 시도합니다. 점수는 `rerank_applied=true`일 때 CrossEncoder 원점수이고 그 외에는 RRF 점수입니다. 출처별 두 결과 제한과 최종 limit는 순위 결정 뒤 적용됩니다. 빈 결과는 리랭커를 로드하거나 적용하지 않습니다. 필드는 기존 결과별 텍스트와 구조화된 `{"result": [...]}` 양쪽 출력에 포함됩니다.
+초기화·추론·점수 검증 실패 시 기존 RRF 순서와 점수를 반환합니다. 각 결과의 `rerank_requested`, `rerank_applied`, `rerank_error`로 요청과 실제 적용을 구분합니다. 실패 코드는 각각 `reranker_init_failed`, `reranker_inference_failed`, `reranker_invalid_scores`이며 성공이나 명시적 false에는 오류 코드가 없습니다. 초기화 실패는 리랭커 인스턴스에 보존되므로 재초기화하려면 데몬을 재시작하세요. 추론·점수 실패는 다음 검색에서 다시 시도합니다. 점수는 `rerank_applied=true`일 때 CrossEncoder 원점수이고 그 외에는 RRF 점수입니다. 출처별 두 결과 제한(`retrieval.max_chunks_per_source`, 기본 `2`)과 최종 limit는 순위 결정 뒤 적용됩니다. 빈 결과는 리랭커를 로드하거나 적용하지 않습니다. 필드는 기존 결과별 텍스트와 구조화된 `{"result": [...]}` 양쪽 출력에 포함됩니다.
 
 상태의 리랭커 `device`는 실제 `cuda`/`cpu`이고 초기화 전 또는 초기화 실패 시 `null`입니다. `loaded`와 `last_fallback`도 제공합니다. CPU 선택 코드는 `reranker_cuda_unavailable` 또는 `reranker_cuda_init_failed`로 RRF 폴백과 구분됩니다. 이후 추론이 성공하면 최근 추론 실패 코드는 디바이스 선택 코드(CUDA 성공 시 null)로 돌아갑니다. 이 상태는 Qdrant를 다시 조회하지 않고 매 상태 요청에서 갱신합니다.
 

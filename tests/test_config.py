@@ -179,3 +179,36 @@ def test_repo_knowledge_yaml_example_replaces_legacy_template_and_parses_cleanly
     assert parsed.config_source == "custom_file"
     assert replace(parsed, config_source="defaults") == default_cfg
     assert parsed.indexing_fingerprint() == default_cfg.indexing_fingerprint()
+
+
+def test_settings_from_env_can_skip_vault_config_for_recovery(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    cfg_file = project / ".knowledge.yaml"
+    cfg_file.write_text("discovery: [unclosed\n", encoding="utf-8")
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("KNOWLEDGE_CONFIG_PATH", str(project / "missing.yaml"))
+
+    with pytest.raises(ValueError, match="not found"):
+        Settings.from_env("codex")
+
+    recovered = Settings.from_env("codex", load_vault_config=False)
+    assert recovered.config_path is None
+    assert recovered.vault_config == VaultConfig.default()
+    assert recovered.vault_config.config_source == "defaults"
+    assert recovered.project_root == project.resolve()
+    assert recovered.runtime_dir == project.resolve() / ".knowledge"
+
+    monkeypatch.delenv("KNOWLEDGE_CONFIG_PATH", raising=False)
+    cfg_file.write_text("retrieval:\n  top_k: 5\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="top_k"):
+        Settings.from_env("codex")
+
+    recovered_unknown = Settings.from_env("codex", load_vault_config=False)
+    assert recovered_unknown.config_path is None
+    assert recovered_unknown.vault_config == VaultConfig.default()
