@@ -109,13 +109,15 @@ def test_custom_config_path_resolution_and_missing_fail_fast(tmp_path):
 
 
 def test_config_dataclasses_are_frozen_with_slots():
-    from knowledge_mcp.vault_config import VaultConfig
+    from knowledge_mcp.vault_config import TypeRule, VaultConfig
 
     cfg = VaultConfig.default()
+    type_rule = TypeRule(name="diary", paths=("10_Daily/**",))
     for obj in (
         cfg,
         cfg.discovery,
         cfg.types,
+        type_rule,
         cfg.markdown,
         cfg.markdown.code_blocks,
         cfg.markdown.related_sections,
@@ -132,6 +134,8 @@ def test_config_dataclasses_are_frozen_with_slots():
         cfg.chunking.max_tokens = 100  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         cfg.config_source = "file"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        type_rule.name = "other"  # type: ignore[misc]
 
 
 def test_discovery_validation_and_normalization(tmp_path):

@@ -163,7 +163,7 @@ LocalService 또는 별도의 제한된 계정에 실행 파일/설정은 읽기
 | :--- | :--- | :--- |
 | `parse_failed` | 오류 (Error) | 파일 파싱에 실패함. 주로 손상된 PDF 파일, 암호화된 PDF, 또는 YAML 문법 오류가 있는 Markdown frontmatter에서 발생합니다. |
 | `skipped_no_text` | 스킵 (Skipped) | PDF 파일에 추출 가능한 텍스트 레이어가 없음 (스캔 이미지 PDF 등). OCR을 수행하지 않는 정책에 따라 정상적으로 스킵 처리되며 색인 완료로 간주됩니다. |
-| `skipped_large_file` | 스킵 (Skipped) | 파일 크기가 안전 상한선인 **30MB**를 초과함. 시스템 메모리 및 VRAM 고갈을 방지하기 위해 본문 로드 없이 스킵됩니다. |
+| `skipped_large_file` | 스킵 (Skipped) | 파일 크기가 안전 상한선인 `discovery.max_file_size_mb`(기본 **30MB**)를 초과함. 시스템 메모리 및 VRAM 고갈을 방지하기 위해 본문 로드 없이 스킵됩니다. |
 | `unchanged` | 정상 (Unchanged) | 파일의 내용 해시(Hash)가 변경되지 않아 재색인을 건너뜀. |
 | `added` | 완료 (Added) | 새로 추가된 파일이 성공적으로 청크화 및 임베딩되어 Qdrant에 저장됨. |
 | `changed` | 완료 (Changed) | 내용이 수정된 파일의 이전 세대 청크가 삭제되고 새 청크로 교체됨. |

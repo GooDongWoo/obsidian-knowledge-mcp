@@ -155,7 +155,7 @@ class Settings:
         )
 
     @classmethod
-    def from_env(cls, client_name: str) -> "Settings":
+    def from_env(cls, client_name: str, *, load_vault_config: bool = True) -> "Settings":
         package_project = Path(__file__).resolve().parents[2]
         _load_env_file(package_project)
         raw_vault = os.environ.get("KNOWLEDGE_VAULT_ROOT")
@@ -196,5 +196,6 @@ class Settings:
             onnx_intra_op_num_threads=int(os.environ.get("KNOWLEDGE_ONNX_INTRA_OP_NUM_THREADS", "4")),
             inference_precision=os.environ.get("KNOWLEDGE_INFERENCE_PRECISION", "auto"),
             daemon_idle_timeout_minutes=int(os.environ.get("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "0")),
-            config_path=Path(raw_config_path) if raw_config_path else None,
+            config_path=Path(raw_config_path) if (load_vault_config and raw_config_path) else None,
+            vault_config=None if load_vault_config else VaultConfig.default(),
         )

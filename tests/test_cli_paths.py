@@ -491,7 +491,7 @@ def test_cli_daemon_install_uninstall_and_status_with_service(tmp_path, monkeypa
             )
 
     fake_service = FakeService()
-    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _, **_kwargs: settings)
     monkeypatch.setattr(cli, "get_service_manager", lambda *a, **kw: fake_service)
     monkeypatch.setattr(cli, "is_daemon_running", lambda **kw: False)
     monkeypatch.setattr(cli, "get_daemon_pid", lambda _: None)
@@ -625,3 +625,99 @@ def test_cli_dependencies_forwards_retrieval_config_to_multimodel_store(tmp_path
     assert captured["retrieval_config"].rerank_candidates == 15
     assert captured["retrieval_config"].max_chunks_per_source == 4
 
+
+def test_cli_daemon_stop_status_uninstall_recover_with_invalid_yaml_and_missing_config_path(
+    tmp_path, monkeypatch, capsys
+):
+    from knowledge_mcp import cli
+    from knowledge_mcp.service import ServiceStatus
+    from knowledge_mcp.vault_config import VaultConfig
+
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    cfg_file = project / ".knowledge.yaml"
+    cfg_file.write_text("retrieval:\n  top_k: 5\n", encoding="utf-8")
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("KNOWLEDGE_CONFIG_PATH", str(project / "missing.yaml"))
+
+    observed_settings = []
+
+    class FakeService:
+        def uninstall(self):
+            return True
+
+        def status(self):
+            return ServiceStatus(
+                installed=False,
+                mode=None,
+                backend="windows-task-scheduler",
+                target="ObsidianKnowledgeDaemon",
+            )
+
+        def install(self, mode="on-demand"):
+            raise AssertionError("install should not run when config is invalid")
+
+    def fake_stop(settings, *, port, host):
+        observed_settings.append(("stop", settings))
+        return True
+
+    def fake_service_manager(settings, *, host, port):
+        observed_settings.append(("service", settings))
+        return FakeService()
+
+    def unexpected_start(*args, **kwargs):
+        raise AssertionError("start_daemon_process should not run when config is invalid")
+
+    def unexpected_run(*args, **kwargs):
+        raise AssertionError("run_daemon should not run when config is invalid")
+
+    monkeypatch.setattr(cli, "stop_daemon_process", fake_stop)
+    monkeypatch.setattr(cli, "get_service_manager", fake_service_manager)
+    monkeypatch.setattr(cli, "is_daemon_running", lambda **kwargs: True)
+    monkeypatch.setattr(cli, "get_daemon_pid", lambda _: 4321)
+    monkeypatch.setattr(cli, "start_daemon_process", unexpected_start)
+    monkeypatch.setattr(cli, "run_daemon", unexpected_run)
+
+    # stop, status, and uninstall succeed even with missing KNOWLEDGE_CONFIG_PATH and invalid .knowledge.yaml
+    assert cli.main(["daemon", "stop"]) == 0
+    assert "Daemon stopped." in capsys.readouterr().out
+
+    assert cli.main(["daemon", "status"]) == 0
+    assert "PID: 4321" in capsys.readouterr().out
+
+    assert cli.main(["daemon"]) == 0
+    assert "PID: 4321" in capsys.readouterr().out
+
+    assert cli.main(["daemon", "uninstall"]) == 0
+    assert "Daemon service removed." in capsys.readouterr().out
+
+    # Test again with KNOWLEDGE_CONFIG_PATH unset so malformed .knowledge.yaml itself is reached if loaded
+    monkeypatch.delenv("KNOWLEDGE_CONFIG_PATH", raising=False)
+    cfg_file.write_text("discovery: [unclosed\n", encoding="utf-8")
+
+    assert cli.main(["daemon", "stop"]) == 0
+    assert "Daemon stopped." in capsys.readouterr().out
+
+    assert cli.main(["daemon", "status"]) == 0
+    assert "PID: 4321" in capsys.readouterr().out
+
+    assert cli.main(["daemon", "uninstall"]) == 0
+    assert "Daemon service removed." in capsys.readouterr().out
+
+    for _, recorded in observed_settings:
+        assert recorded.config_path is None
+        assert recorded.vault_config == VaultConfig.default()
+
+    # daemon start, install, and run still fail fast on invalid config
+    for failing_args in (["daemon", "start"], ["daemon", "install"], ["daemon", "run"]):
+        assert cli.main(failing_args) == 1
+        assert "invalid YAML" in capsys.readouterr().err
+
+    monkeypatch.setenv("KNOWLEDGE_CONFIG_PATH", str(project / "missing.yaml"))
+    for failing_args in (["daemon", "start"], ["daemon", "install"], ["daemon", "run"]):
+        assert cli.main(failing_args) == 1
+        assert "not found" in capsys.readouterr().err
