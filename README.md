@@ -30,7 +30,7 @@ To permanently solve these resource bottlenecks, the architecture was restructur
    - **CPU Thread Clamping**: PyTorch inference defaults to 4 threads, clamped to the available CPU count. This controls inference parallelism; CPU utilization can still spike.
    - **Batched Inferences**: SentenceTransformer embedding and cross-encoder reranking default to batch 8. Native model inference is serialized across providers, including the retained FastEmbed provider.
    - **Chunked Qdrant Upserts**: Points are upserted in batches of 64 to bound each Qdrant request.
-   - **File Size Ceiling**: Files over 30MB are automatically skipped to protect parser memory.
+   - **File Size Ceiling**: Files over the configured `discovery.max_file_size_mb` limit (default `30` MB in `.knowledge.yaml`) are automatically skipped to protect parser memory.
    - **Docker Rollback Limit**: The optional Docker container retains its 4GB Compose limit; this limit does not apply to native Qdrant.
 
 The default BGE embedding and reranker use SentenceTransformer/PyTorch. Configure `KNOWLEDGE_EMBEDDING_BATCH_SIZE` and `KNOWLEDGE_RERANKER_BATCH_SIZE` (1–256), and `KNOWLEDGE_CPU_THREADS` (positive integer, clamped to the host CPU count). Batch 8 was selected from isolated cached-model CUDA measurements using synthetic inputs: compared with batch 32, embedding peak allocated memory fell by about 273 MiB and reranking by about 286 MiB, with nearly equal elapsed time for that sample. Batch 4 yielded smaller additional memory savings and slower processing. These measurements do not predict total system GPU memory or every workload's latency; see the [measurement record](docs/2026-10-01-qdrant-hardening-results.md).
@@ -50,7 +50,7 @@ The [2026-10-21 BF16 results and cutover runbook](docs/2026-10-21-bf16-inference
 - **Sparse BM25 Index**: Built directly inside Qdrant to capture exact technical terms, symbols, and code identifiers.
 - **Reciprocal Rank Fusion (RRF)**: Merges dense and sparse candidates into a unified rank.
 - **Cross-Encoder Re-ranking**: Second-stage re-ranking defaults to enabled via `dragonkue/bge-reranker-v2-m3-ko`, using CUDA when available and CPU when CUDA is unavailable or initialization fails.
-- **Markdown Chunking v2 (`documents-v2:400:60`)**: Excludes fenced code blocks (` ``` `, `~~~`, including `mermaid` and `text` blocks) and explicit trailing related-document sections (such as `🔗 연결된 지식 (Links)`, `연결`, `관련 문서`, `원기록`) from `document` and `embedding_text` while keeping inline backtick identifiers and preserving heading-only fallback chunks for code-only headings. Omitted line ranges are surfaced separately in `SearchResult.code_blocks` (e.g., `["L88-L111 (python)"]`) and `SearchResult.related_links_lines` (e.g., `"L185-L194"`) for on-demand source reading.
+- **Configurable Markdown Chunking (`.knowledge.yaml` `markdown` / `chunking`)**: Uses parser/chunker schema `documents-v2` with configurable `chunking.max_tokens` (default `400`), `chunking.overlap_tokens` (default `60`), `merge_same_heading`, and `embedding_prefix` settings. Supports 4 fenced code-block modes (`exclude_all` by default, `include_all`, `exclude_languages`, `include_languages`), configurable trailing related-section exclusion (neutral empty default unless configured in `.knowledge.yaml`), inline backtick preservation, and heading-only fallback chunks for code-only headings. Omitted line ranges are surfaced separately in `SearchResult.code_blocks` (e.g., `["L88-L111 (python)"]`) and `SearchResult.related_links_lines` (e.g., `"L185-L194"`) for on-demand source reading.
 
 ---
 
@@ -197,7 +197,7 @@ FASTMCP_DEPRECATION_WARNINGS=true
 
 No global OpenTelemetry exporter is configured by this project. SDK tracing dependencies alone do not imply remote export; embedding and search remain local.
 
-To customize `document_type` path classification rules for your Vault structure, copy `.knowledge-types.yaml.example` to `.knowledge-types.yaml` (git-ignored). Explicit frontmatter or sidecar YAML `document_type:` still takes precedence, and files matching no rule default to `other`.
+To customize Vault discovery, `document_type` classification rules, markdown parsing (`code_blocks`, `related_sections`), metadata aliases/security/timezone, chunking, and retrieval/BM25 tuning, copy `.knowledge.yaml.example` to `.knowledge.yaml` in the project root (git-ignored), or point `KNOWLEDGE_CONFIG_PATH` in `.env` to a custom YAML file. When absent, neutral built-in defaults apply (`config_source: "defaults"` in `status`, vs `"file"` or `"custom_file"`). Explicit frontmatter or sidecar YAML `document_type:` still takes precedence over `types.rules`, and unmatched files use `types.default` (`"other"`). Configuration is strictly validated on startup (Fail-Fast) and requires stopping and restarting the daemon (`knowledge-mcp daemon stop` then `start`) to apply; indexing-affecting changes auto-reindex on the next sync, while `retrieval.bm25` changes require a new `KNOWLEDGE_COLLECTION` or `--rebuild`. See the [Metadata & Configuration Guide](docs/metadata-and-configuration.md) for the full 6-section schema.
 
 ### 4.2 Initial Indexing
 Configure the official Qdrant 1.19.1 executable, then execute the initial index:
@@ -256,7 +256,7 @@ Both humans and AI agents (including environments where MCP registration is unav
 - **No Env Required for Running Daemon**: Once the daemon is running on `127.0.0.1:28765`, `find`, `status`, and `sync` work from any new shell without re-exporting `KNOWLEDGE_VAULT_ROOT`. `KNOWLEDGE_VAULT_ROOT` (via environment or `.env`) is only needed if `find` or `sync` must auto-start a stopped daemon.
 - **Stream Separation & Formats**: `stdout` emits UTF-8 JSON (`ensure_ascii=False, indent=2`) by default or a compact summary with `--text`; daemon startup/readiness progress and error messages go to `stderr`.
 - **Key Flags**:
-  - `find`: `-n/--limit` (1–20, default `8`), `-t/--document-type` and `-f/--file-type` (repeatable or comma-separated), `--created-from/to`, `--modified-from/to` (`YYYY-MM-DD`), `--include-private`, `--no-rerank`, `--embedding-model`, `--timeout` (default `30`s), `--wait-timeout` (default `120`s), `--no-auto-start`, `--no-wait`, `--client`, `--host`, `--port`, `--text`.
+  - `find`: `-n/--limit` (1 to configured `retrieval.max_limit`, default `retrieval.default_limit` = `8`, default max `20`), `-t/--document-type` and `-f/--file-type` (repeatable or comma-separated), `--created-from/to`, `--modified-from/to` (`YYYY-MM-DD`), `--include-private`, `--no-rerank`, `--embedding-model`, `--timeout` (default `30`s), `--wait-timeout` (default `120`s), `--no-auto-start`, `--no-wait`, `--client`, `--host`, `--port`, `--text`.
   - `status`: `--timeout` (default `5`s), `--host`, `--port`, `--text`.
   - `sync`: `--rebuild`, `--force-full-hash`, `--timeout` (default `300`s), `--wait-timeout` (default `120`s), `--no-auto-start`, `--no-wait`, `--client`, `--host`, `--port`, `--text`.
 - **Auto-Start, Readiness & Exit Codes**: By default, `find` and `sync` auto-start a stopped daemon and wait up to `--wait-timeout` for readiness (`starting`/`indexing` for `find`, `starting` for `sync`). Use `--no-auto-start` or `--no-wait` to fail fast. Never automatically resend `sync` after a timeout—inspect `knowledge-mcp status` instead.
@@ -328,8 +328,8 @@ During cutover, close the old clients/proxies, stop the old daemon, and confirm 
 
 | Tool Name | HTTP REST Endpoint | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `qdrant-find` | `POST /api/find` | Hybrid semantic + BM25 search across your Vault. | `query` (str, required)<br>`document_type` (list[str])<br>`file_type` (`["md", "txt", "pdf"]`)<br>`created_from`/`created_to` (`YYYY-MM-DD`)<br>`modified_from`/`modified_to` (`YYYY-MM-DD`)<br>`include_private` (bool, default: `false`)<br>`rerank` (bool, default: `true`)<br>`limit` (int, default: 8)<br>`embedding_model` (str \| null) |
-| `knowledge-index-status` | `GET /api/status` | Inspect indexing health, point counts, and errors. | *None* |
+| `qdrant-find` | `POST /api/find` | Hybrid semantic + BM25 search across your Vault. | `query` (str, required)<br>`document_type` (list[str])<br>`file_type` (`["md", "txt", "pdf"]`)<br>`created_from`/`created_to` (`YYYY-MM-DD`)<br>`modified_from`/`modified_to` (`YYYY-MM-DD`)<br>`include_private` (bool, default: `false`)<br>`rerank` (bool, default: `true`)<br>`limit` (int, default: `retrieval.default_limit` = 8)<br>`embedding_model` (str \| null) |
+| `knowledge-index-status` | `GET /api/status` | Inspect indexing health, point counts, `config_source`, and errors. | *None* |
 | `knowledge-index-sync` | `POST /api/sync` | Trigger an on-demand incremental sync. | `rebuild` (bool, default: `false`)<br>`force_full_hash` (bool, default: `false`) |
 
 The JSON REST endpoints (`/api/find`, `/api/status`, `/api/sync`) run on the same FastMCP HTTP app and share 1:1 domain parity with `/mcp`:
@@ -369,6 +369,6 @@ For in-depth guides, operational scripts, and diagnostics:
 
 - 📖 **[Korean User Guide (한국어 운영 가이드)](docs/user-guide-ko.md)**: Detailed PowerShell commands, manual rebuilds, step-by-step operations, and local setup scripts.
 - 🔍 **[Qdrant Status & Diagnostics Guide](docs/qdrant-status-and-diagnostics.md)**: Explains status keywords (`completed`, `partial`, `parse_failed`), Qdrant REST APIs, SQLite schema, and unindexed file tracking scripts.
-- 🏷️ **[Metadata & Configuration Guide](docs/metadata-and-configuration.md)**: Formatting YAML frontmatter, sidecar files, `.knowledgeignore`, `.knowledge-types.yaml`, and privacy levels (`public`/`private`).
+- 🏷️ **[Metadata & Configuration Guide](docs/metadata-and-configuration.md)**: Formatting YAML frontmatter, sidecar files, `.knowledgeignore`, `.knowledge.yaml` (6-section Vault configuration, Fail-Fast validation, `KNOWLEDGE_CONFIG_PATH`), and privacy levels (`public`/`private`).
 - ⚡ **[Daemon Architecture & Resource Limits Session Log](docs/2026-09-20-daemon-architecture-and-resource-limits.md)**: Deep-dive root-cause analysis on RAM freezing and the 5-layer guardrail implementation.
 - 📊 **[Interactive Architecture Diagram](docs/obsidian-knowledge-architecture.html)**: Standalone HTML architecture map with themes and component inspection.

@@ -123,7 +123,9 @@ FASTMCP_DEPRECATION_WARNINGS=true
 
 프로젝트는 global OpenTelemetry exporter를 구성하지 않습니다. SDK tracing 의존성의 설치 자체가 원격 export를 의미하지 않으며, 노트 임베딩과 검색은 로컬에서 처리됩니다.
 
-개인 Vault 폴더 구조에 맞게 `document_type` 자동 분류 규칙을 쓰려면 `.knowledge-types.yaml.example`을 프로젝트 루트의 `.knowledge-types.yaml`(Git 추적 제외)로 복사해 수정하세요. 문서 frontmatter 또는 sidecar YAML의 명시적 `document_type:` 키가 항상 우선하며, 규칙에 매칭되지 않은 파일은 `other`로 분류됩니다.
+Vault 탐색 범위, `document_type` 자동 분류, 마크다운 코드 블록/연관 섹션 필터링, 메타데이터 별칭/보안 매핑/타임존/날짜 소스, 청킹, 검색·BM25 설정을 커스터마이즈하려면 `.knowledge.yaml.example`을 프로젝트 루트의 `.knowledge.yaml`(Git 추적 제외)로 복사해 수정하거나 `.env`의 `KNOWLEDGE_CONFIG_PATH`에 사용자 지정 YAML 경로를 설정하세요. 설정 파일이 없어도 중립 내장 기본값으로 정상 동작하며, `status`의 `config_source` 필드(`defaults` | `file` | `custom_file`)로 활성 설정 출처를 확인할 수 있습니다. Frontmatter/Sidecar의 명시적 `document_type:` 키는 `types.rules`보다 항상 우선하며, 매칭되지 않은 파일은 `types.default`(기본 `"other"`)로 분류됩니다.
+
+`.knowledge.yaml`은 기동 시 1회 엄격 검증(Fail-Fast: 문법 오류·오타 키·잘못된 범위/정규식/타임존·누락된 `KNOWLEDGE_CONFIG_PATH` 시 `ValueError`로 즉시 중단)되며, 변경 후에는 데몬을 중지 후 재시작(`daemon stop` → `daemon start`)해야 반영됩니다. `discovery`/`types`/`markdown`/`metadata`/`chunking` 변경은 다음 `sync`에서 자동 재색인되며, `retrieval.bm25` 변경 시에는 새 `KNOWLEDGE_COLLECTION` 지정 또는 `sync --rebuild`/`rebuild`가 필요합니다. 상세 스키마는 [문서 메타데이터 및 설정 가이드](metadata-and-configuration.md)를 참고하세요.
 
 ### 2.3 PyTorch 추론 정밀도와 기존 인덱스 전환
 
@@ -237,7 +239,7 @@ C:\Path\To\obsidian-knowledge-mcp\.venv\Scripts\knowledge-mcp.exe status --text
 
 - **스트림 및 인코딩**: `stdout`에는 데이터(기본 UTF-8 JSON `ensure_ascii=False, indent=2` 또는 `--text` 요약)만 출력하고, 데몬 기동·대기 안내와 오류 메시지는 항상 `stderr`로 분리합니다. Windows CP949 콘솔에서도 한글이 깨지지 않도록 `utf-8` 안전 출력을 적용합니다.
 - **`find` 필터 옵션**:
-  - `-n`, `--limit <1~20>` (기본 `8`)
+  - `-n`, `--limit <1~retrieval.max_limit>` (미지정 시 `retrieval.default_limit`, 내장 기본값 `8` / 기본 상한 `20`)
   - `-t`, `--document-type <값>`: 반복 지정(`-t diary -t award`) 및 쉼표 구분(`-t diary,experience`) 모두 지원
   - `-f`, `--file-type <값>`: `md`, `txt`, `pdf` (반복 및 쉼표 구분 지원)
   - `--created-from` / `--created-to`, `--modified-from` / `--modified-to` (`YYYY-MM-DD`)
@@ -328,7 +330,7 @@ Obsidian Vault에서 밀집 벡터(`BGE-m3-ko`)와 희소 BM25를 결합한 하�
 | `created_from` / `created_to` | string | None | 생성일 범위 (`YYYY-MM-DD`) |
 | `modified_from` / `modified_to` | string | None | 수정일 범위 (`YYYY-MM-DD`) |
 | `include_private` | bool | `false` | `true` 설정 시 비공개 문서 포함 |
-| `limit` | int | `8` | 반환할 청크 수 (1~20) |
+| `limit` | int | `8` (`retrieval.default_limit`) | 반환할 청크 수 (1~`retrieval.max_limit`, 내장 기본 상한 `20`) |
 | `embedding_model` | string | `dragonkue/BGE-m3-ko` | 사용할 임베딩 모델 인덱스 |
 | `rerank` | bool | `true` | 한국어 Cross-Encoder(`bge-reranker-v2-m3-ko`) 적용 여부 |
 
@@ -338,7 +340,7 @@ Obsidian Vault에서 밀집 벡터(`BGE-m3-ko`)와 희소 BM25를 결합한 하�
 
 상태의 리랭커 `device`는 실제 `cuda`/`cpu`이고 초기화 전 또는 초기화 실패 시 `null`입니다. `loaded`와 `last_fallback`도 제공합니다. CPU 선택 코드는 `reranker_cuda_unavailable` 또는 `reranker_cuda_init_failed`로 RRF 폴백과 구분됩니다. 이후 추론이 성공하면 최근 추론 실패 코드는 디바이스 선택 코드(CUDA 성공 시 null)로 돌아갑니다. 이 상태는 Qdrant를 다시 조회하지 않고 매 상태 요청에서 갱신합니다.
 
-마크다운 청킹 전략 `documents-v2:400:60`에서는 펜스 코드 블록(` ``` `, `~~~`, `mermaid`·`text` 포함)과 문서 말미의 명시적 연관 문서 섹션(`🔗 연결된 지식 (Links)`, `연결`, `관련 기록/문서`, `원기록` 등)을 임베딩(`embedding_text`), BM25(`document`), 리랭커 입력에서 제외하고 인라인 백틱 식별자만 유지합니다. 산문 없이 코드 블록만 있는 헤딩 섹션은 헤딩 텍스트로 최소 청크를 보존합니다. 생략된 위치는 `SearchResult`의 별도 필드인 `code_blocks`(예: `["L88-L111 (python)"]`)와 `related_links_lines`(예: `"L185-L194"`)로 반환하므로, 코드 원문이나 연관 문서 탐색이 필요할 때 해당 줄 범위만 열람할 수 있습니다.
+마크다운 청킹(`documents-v2`, `.knowledge.yaml`의 `markdown`·`chunking` 설정으로 제어)은 기본값 기준 `max_tokens: 400`, `overlap_tokens: 60`, `code_blocks.mode: "exclude_all"`로 동작하며, 제외된 펜스 코드 블록(` ``` `, `~~~`)과 `related_sections`에 설정된 문서 말미 연관 문서 섹션(중립 기본값 비활성, `.knowledge.yaml`에 볼트별 헤딩·접두사·접미사·정규식 지정 시 제외)을 임베딩(`embedding_text`), BM25(`document`), 리랭커 입력에서 제외하고 인라인 백틱 식별자만 유지합니다. 산문 없이 코드 블록만 있는 헤딩 섹션은 `preserve_code_only_heading: true`(기본값)일 때 헤딩 텍스트로 최소 청크를 보존합니다. 생략된 위치는 `SearchResult`의 별도 필드인 `code_blocks`(예: `["L88-L111 (python)"]`)와 `related_links_lines`(예: `"L185-L194"`)로 반환하므로, 코드 원문이나 연관 문서 탐색이 필요할 때 해당 줄 범위만 열람할 수 있습니다.
 
 **에이전트 대화창 호출 예시**:
 > "obsidian_knowledge의 qdrant-find로 'CUDA 가속' 관련 문서를 찾아줘. 출처 경로와 줄 번호도 포함해줘."  
@@ -347,7 +349,7 @@ Obsidian Vault에서 밀집 벡터(`BGE-m3-ko`)와 희소 BM25를 결합한 하�
 ---
 
 ### 5.2 `knowledge-index-status` (인덱스 상태 확인)
-컬렉션별 색인 상태(`completed`, `partial`), 등록된 청크 수(`point_count`), 최근 실행의 추가/수정/삭제 건수 및 오류 코드를 반환합니다.
+컬렉션별 색인 상태(`completed`, `partial`), 등록된 청크 수(`point_count`), 활성 설정 출처(`config_source`: `"defaults"` | `"file"` | `"custom_file"`), 최근 실행의 추가/수정/삭제 건수 및 오류 코드를 반환합니다.
 
 실시간 모델 상태는 `models`의 각 항목(단일 store는 최상위)에 `embedding_precision_policy`, `embedding_effective_dtype`, `embedding_device`를 추가합니다. `reranker`에는 `precision_policy`, `effective_dtype`, `device`, `loaded`, `last_fallback`이 있습니다. 초기화 전 dtype/device는 `null`일 수 있습니다. 상태 조회 자체는 모델을 로드하지 않으며 Qdrant 재조회 없이 현재 모델 사실을 갱신합니다. 전환 시 두 모델 dtype·fallback·색인 완료·실제 검색을 함께 확인하세요.
 
@@ -400,6 +402,6 @@ $env:KNOWLEDGE_QDRANT_NATIVE_STORAGE = "C:/Users/YourName/qdrant-native"
 `daemon.log`는 실행 중에도 기본 1 MiB에서 회전하며 `daemon.log.1`~`.3` 세 파일을 보관합니다. `KNOWLEDGE_DAEMON_LOG_MAX_BYTES`, `KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT`로 상한을 조절합니다. 파일에는 시각, 심각도, 안정적인 이벤트 코드만 저장하며 라이브러리 메시지, stdout/stderr 원문, traceback은 버립니다. 포그라운드 실행에서는 콘솔 진단을 확인할 수 있습니다. 로그 초기화 전 실패는 종료 코드만 확인 가능할 수 있습니다. 기존 로그에는 과거 원문이 남아 있을 수 있으므로 필요 시 데몬을 중지한 뒤 직접 정리하세요.
 
 - [Qdrant 상태 키워드 및 진단 가이드 (qdrant-status-and-diagnostics.md)](qdrant-status-and-diagnostics.md): Qdrant REST API, SQLite 상태 테이블 분석, 미색인 파일 추적 및 에러 코드 상세.
-- [문서 메타데이터 및 설정 가이드 (metadata-and-configuration.md)](metadata-and-configuration.md): Frontmatter 문법, sidecar yaml, ignore 설정, security 레벨.
+- [문서 메타데이터 및 설정 가이드 (metadata-and-configuration.md)](metadata-and-configuration.md): Frontmatter 문법, sidecar yaml, ignore 설정, `.knowledge.yaml` 6개 섹션 통합 설정, security 레벨.
 - [데몬 아키텍처 및 리소스 상한 설계 문서 (2026-09-20-daemon-architecture-and-resource-limits.md)](2026-09-20-daemon-architecture-and-resource-limits.md): 메모리 프리징 해결 과정과 5중 리소스 가드레일 분석.
 - [대화형 아키텍처 다이어그램 (obsidian-knowledge-architecture.html)](obsidian-knowledge-architecture.html): 브라우저에서 인터랙티브하게 확인 가능한 시스템 다이어그램.

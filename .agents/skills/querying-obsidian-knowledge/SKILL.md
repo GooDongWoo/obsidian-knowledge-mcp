@@ -61,20 +61,20 @@ The invocation method for `obsidian_knowledge` tools depends on the AI client an
   knowledge-mcp find "<query for independent unit concept>" --limit 8
   # Optional filters: -t diary,experience -f md --created-from YYYY-MM-DD --include-private --no-rerank --text
   ```
-  - Default `stdout` is MCP-parity JSON (`{"result": [...]}`), sharing the exact same schema, `limit <= 20`, and `include_private=false` constraints as `qdrant-find`. Exit codes: `0` success, `1` validation/execution error, `2` daemon not running (`--no-auto-start`), `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` timeout.
+  - Default `stdout` is MCP-parity JSON (`{"result": [...]}`), sharing the exact same schema, `limit <= retrieval.max_limit` (default `20`), `retrieval.default_limit` (default `8`), and `include_private=false` constraints as `qdrant-find`. Exit codes: `0` success, `1` validation/execution error, `2` daemon not running (`--no-auto-start`), `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` timeout.
 
 #### Parameter Constraints
 - `query` (string, required): Search query string (minimum 1 character excluding whitespace).
-- `limit` (integer, default: 8): **Range of 1 to 20 required** (must never exceed 20 due to the `le=20` constraint).
+- `limit` (integer, default: `retrieval.default_limit`, built-in default `8`): **Range of 1 to `retrieval.max_limit` required** (built-in default `20`; runtime validation rejects values exceeding configured `retrieval.max_limit`).
 - `rerank` (boolean, default: `true`):
   - `false`: RRF (Dense + BM25) hybrid fusion score (0 to less than 1).
   - `true`: Cross-Encoder (`bge-reranker-v2-m3-ko`) second-stage reranking score. Recommended when semantic relevance is critical.
 - `include_private` (boolean, default: `false`): Whether to include `security: private` documents. Set to `true` only when the user explicitly requests or approves including private documents.
 - `document_type` (list[string] | null): Document type filter.
-  - Matches explicit frontmatter/sidecar `document_type`, user-defined path rules in `.knowledge-types.yaml` (copied from `.knowledge-types.yaml.example`), or `"other"` when unmatched.
+  - Matches explicit frontmatter/sidecar `document_type` (or configured `metadata.fields.document_type` aliases), user-defined path rules in `.knowledge.yaml` (`types.rules`, copied from `.knowledge.yaml.example` or configured via `KNOWLEDGE_CONFIG_PATH`), or `types.default` (`"other"` by default) when unmatched.
 - `file_type` (list[string] | null): File extension filter (choose from `["md"]`, `["txt"]`, `["pdf"]`).
-- `created_from` / `created_to` (string | null): Creation date range (`YYYY-MM-DD` format, 00:00:00 to 23:59:59 Seoul time).
-- `modified_from` / `modified_to` (string | null): Modification date range (`YYYY-MM-DD` format).
+- `created_from` / `created_to` (string | null): Creation date range (`YYYY-MM-DD` format, 00:00:00 to 23:59:59 in configured `metadata.timezone`, default `"local"` e.g. `"Asia/Seoul"`).
+- `modified_from` / `modified_to` (string | null): Modification date range (`YYYY-MM-DD` format, same configured `metadata.timezone`).
 
 #### Returned Data (`SearchResult`) Structure and Source Verification
 Search results are returned in the following structure:
@@ -97,7 +97,7 @@ Search results are returned in the following structure:
 }
 ```
 - **Source Verification**: When checking the original text with `view_file` or `read_file`, refer to `source_path` along with `start_line`~`end_line` and `heading_path` to understand the exact context.
-- **Code Blocks & Related Links Pointers**: Under chunking schema `documents-v2:400:60`, fenced code blocks (` ``` `, `~~~`) and explicit trailing related-document sections are excluded from `document` and `embedding_text` during indexing. When code details or linked notes are relevant to the task, inspect the line ranges reported in `code_blocks` (e.g., `L88-L111`) and `related_links_lines` (e.g., `L185-L194`) directly in `source_path`.
+- **Code Blocks & Related Links Pointers**: Under chunking schema `documents-v2` (configured via `.knowledge.yaml` `markdown` and `chunking`, defaulting to `max_tokens: 400`, `overlap_tokens: 60`, `code_blocks.mode: "exclude_all"`, and neutral empty `related_sections`), excluded fenced code blocks (` ``` `, `~~~`) and any configured trailing related-document sections are omitted from `document` and `embedding_text` during indexing. When code details or linked notes are relevant to the task, inspect the line ranges reported in `code_blocks` (e.g., `L88-L111`) and `related_links_lines` (e.g., `L185-L194`) directly in `source_path`.
 
 ---
 
@@ -125,6 +125,7 @@ Call to check index health before searching, or to verify reflection after synch
 
 - Return Status:
   - `status`: `"completed"` (normal), `"partial"` (some documents failed parsing or were unextracted), `"failed"` (error).
+  - `config_source`: Active `.knowledge.yaml` configuration source (`"defaults"`, `"file"`, or `"custom_file"` via `KNOWLEDGE_CONFIG_PATH`).
   - Even if the status is `partial`, search can proceed because most valid documents are indexed, but state in the response that results may be incomplete.
 
 ---
@@ -191,6 +192,6 @@ Verify the actual project name, user role, measurement evidence, and decision co
 ## 5. Common Misconceptions and Prevention Rules
 
 - ❌ Misjudging "tool missing" because `qdrant-find` is not in the tool declaration list or MCP is unregistered, and immediately falling back to text grep search (-> **Invoke via `call_mcp_tool` or `knowledge-mcp find`**)
-- ❌ Passing a value exceeding 20 to the `limit` / `--limit` parameter, causing a validation error (-> **Specify at most 20 or less**)
+- ❌ Passing a value exceeding configured `retrieval.max_limit` (default `20`) to the `limit` / `--limit` parameter, causing a validation error (-> **Specify a value within `1..max_limit`**)
 - ❌ Reading only the search chunk text and skipping verification of the source text (`source_path`)
 - ❌ Blindly retrying `sync` or calling `rebuild: true` / `--rebuild` when a timeout occurs (-> **Check `knowledge-index-status` or `knowledge-mcp status` first**)
