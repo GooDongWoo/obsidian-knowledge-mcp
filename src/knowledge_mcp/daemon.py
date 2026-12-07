@@ -221,6 +221,10 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_INFERENCE_PRECISION"] = settings.inference_precision
     env["KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES"] = str(settings.daemon_idle_timeout_minutes)
     env["KNOWLEDGE_DAEMON_BACKGROUND"] = "1"
+    if settings.config_path is not None:
+        env["KNOWLEDGE_CONFIG_PATH"] = str(settings.config_path)
+    else:
+        env.pop("KNOWLEDGE_CONFIG_PATH", None)
 
     # The child installs rotating safe streams. An inherited raw file handle
     # would bypass both privacy filtering and rotation for its entire lifetime.

@@ -818,3 +818,34 @@ def test_start_daemon_process_broke_away_false_writes_stderr_only_when_present(s
     assert captured_none.out == ""
     assert captured_none.err == ""
 
+
+def test_start_daemon_process_propagates_and_clears_knowledge_config_path(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+    custom_cfg = tmp_path / "custom.yaml"
+    custom_cfg.write_text("types:\n  default: note\n", encoding="utf-8")
+
+    fake_service = MagicMock()
+    fake_service.status.return_value = MagicMock(installed=False)
+    captured_envs = []
+
+    def fake_spawn(cmd, *, cwd, env, **kwargs):
+        captured_envs.append(env)
+        proc = MagicMock(pid=4321)
+        proc.poll.return_value = None
+        return MagicMock(process=proc, broke_away=True)
+
+    with_custom = Settings.from_paths(vault_root=vault, project_root=project, config_path=custom_cfg)
+    without_custom = Settings.from_paths(vault_root=vault, project_root=project)
+    monkeypatch.setenv("KNOWLEDGE_CONFIG_PATH", str(tmp_path / "stale.yaml"))
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True, False, False, True]), \
+         patch("knowledge_mcp.daemon.spawn_detached", side_effect=fake_spawn):
+        assert start_daemon_process(with_custom, port=28765, timeout=5.0) == 4321
+        assert start_daemon_process(without_custom, port=28765, timeout=5.0) == 4321
+
+    assert captured_envs[0]["KNOWLEDGE_CONFIG_PATH"] == str(custom_cfg.resolve())
+    assert "KNOWLEDGE_CONFIG_PATH" not in captured_envs[1]

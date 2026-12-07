@@ -236,7 +236,7 @@ def test_cli_import_keeps_ml_and_mcp_out_of_client_process():
         [
             sys.executable,
             "-c",
-            "import sys, knowledge_mcp.cli, knowledge_mcp.daemon, knowledge_mcp.service; "
+            "import sys, knowledge_mcp.cli, knowledge_mcp.daemon, knowledge_mcp.service, knowledge_mcp.vault_config; "
             "heavy = {'torch', 'onnxruntime', 'fastembed', 'sentence_transformers', "
             "'fastmcp', 'mcp', 'pydantic', 'starlette', 'httpx2'}; "
             "loaded = heavy & sys.modules.keys(); "
