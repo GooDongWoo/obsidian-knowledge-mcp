@@ -523,7 +523,10 @@ async def test_metadata_changes_reindex_without_source_hash_change(indexer, side
     if sidecar:
         (root / "sample.txt.meta.yaml").write_text("security: private\n", encoding="utf-8")
     else:
-        (indexer.settings.project_root / ".knowledge-types.yaml").write_text("types:\n  experience:\n    paths: ['*.txt']\n", encoding="utf-8")
+        (indexer.settings.project_root / ".knowledge.yaml").write_text(
+            "types:\n  rules:\n    experience:\n      paths: ['*.txt']\n", encoding="utf-8",
+        )
+        indexer.settings = replace(indexer.settings, vault_config=None)
     result = await indexer.sync()
     after = (await points(indexer))[0]
     assert (result.changed, result.failed) == (1, 0)
@@ -545,7 +548,11 @@ async def test_generation_changes_with_indexing_configuration(indexer, monkeypat
     elif configuration == "dense":
         indexer.settings = replace(indexer.settings, dense_model="test/model-v2")
     else:
-        monkeypatch.setitem(module.BM25_OPTIONS, "k", 1.8)
+        (indexer.settings.project_root / ".knowledge.yaml").write_text(
+            "retrieval:\n  bm25:\n    tokenizer: word\n    language: english\n",
+            encoding="utf-8",
+        )
+        indexer.settings = replace(indexer.settings, vault_config=None)
     after_hash, after_generation = indexer._fingerprint(source)
     assert before_generation != after_generation
     assert before_hash == after_hash
@@ -793,6 +800,20 @@ async def test_parser_version_change_invalidates_stat_cache(indexer, monkeypatch
 async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, monkeypatch):
     import knowledge_mcp.indexer as module
 
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "markdown:",
+                "  related_sections:",
+                "    headings: ['연결된 지식']",
+                "    strip_leading_prefixes: ['🔗']",
+                "    strip_trailing_suffixes: ['(Links)']",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
     source = indexer.settings.vault_root / "sample.md"
     source.write_text(
         "\n".join(
@@ -831,6 +852,20 @@ async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, 
 @pytest.mark.anyio
 @pytest.mark.parametrize("field", ["code_blocks", "related_links_lines", "missing_code_blocks"])
 async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_mismatch(indexer, field):
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "markdown:",
+                "  related_sections:",
+                "    headings: ['연결된 지식']",
+                "    strip_leading_prefixes: ['🔗']",
+                "    strip_trailing_suffixes: ['(Links)']",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
     source = indexer.settings.vault_root / "sample.md"
     source.write_text(
         "\n".join(
@@ -864,3 +899,170 @@ async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_misma
     summary = await indexer.backfill_embedding_text(apply=True)
     assert summary.blocked_sources > 0
     assert summary.updated_points == 0
+
+
+@pytest.mark.anyio
+async def test_vault_config_indexing_sections_trigger_incremental_reindex(indexer):
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text("# Sample\nOriginal source body\n## Links\n- [[other]]\n", encoding="utf-8")
+    assert (await indexer.sync()).added == 1
+    assert len(await points(indexer)) == 2
+    before_entry = indexer.manifest.completed_files()["sample.md"]
+    before_hash = indexer._indexing_inputs()["vault_config_hash"]
+
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "types:",
+                "  rules:",
+                "    project:",
+                "      paths: ['sample.md']",
+                "markdown:",
+                "  related_sections:",
+                "    headings: ['Links']",
+                "metadata:",
+                "  security:",
+                "    default: private",
+                "chunking:",
+                "  embedding_prefix:",
+                "    include_title: false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
+    assert indexer._indexing_inputs()["vault_config_hash"] != before_hash
+
+    result = await indexer.sync()
+    assert (result.changed, result.failed) == (1, 0)
+    after_entry = indexer.manifest.completed_files()["sample.md"]
+    assert after_entry.content_hash == before_entry.content_hash
+    assert after_entry.indexing_version != before_entry.indexing_version
+    current = await points(indexer)
+    assert len(current) == 1
+    assert current[0].payload["metadata"]["document_type"] == "project"
+    assert current[0].payload["metadata"]["security_level"] == "private"
+    assert current[0].payload["embedding_text"] == "Sample\nOriginal source body"
+
+
+@pytest.mark.anyio
+async def test_retrieval_only_tuning_does_not_trigger_reindex(indexer, monkeypatch):
+    assert (await indexer.sync()).added == 1
+    before_entry = indexer.manifest.completed_files()["sample.md"]
+    before_inputs = indexer._indexing_inputs()
+
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "retrieval:",
+                "  prefetch_limit: 50",
+                "  rerank_candidates: 80",
+                "  max_chunks_per_source: 5",
+                "  default_limit: 12",
+                "  max_limit: 30",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
+    assert indexer._indexing_inputs() == before_inputs
+
+    replace_calls = []
+    original_replace = indexer.store.replace_generation
+
+    async def spy_replace(*args, **kwargs):
+        replace_calls.append(args)
+        return await original_replace(*args, **kwargs)
+
+    monkeypatch.setattr(indexer.store, "replace_generation", spy_replace)
+    result = await indexer.sync()
+    assert (result.unchanged, result.changed, result.failed) == (1, 0, 0)
+    assert replace_calls == []
+    assert indexer.manifest.completed_files()["sample.md"].indexing_version == before_entry.indexing_version
+
+
+@pytest.mark.anyio
+async def test_retrieval_bm25_change_reindexes_and_blocks_backfill(indexer):
+    assert (await indexer.sync()).added == 1
+    before_entry = indexer.manifest.completed_files()["sample.md"]
+    assert indexer._indexing_inputs()["bm25_options"] == {"tokenizer": "multilingual", "language": "none"}
+
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "retrieval:\n  bm25:\n    tokenizer: word\n    language: english\n",
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
+    assert indexer._indexing_inputs()["bm25_options"] == {"tokenizer": "word", "language": "english"}
+
+    blocked = await indexer.backfill_embedding_text()
+    assert blocked.blocked_sources > 0
+
+    result = await indexer.sync()
+    assert (result.changed, result.failed) == (1, 0)
+    after_entry = indexer.manifest.completed_files()["sample.md"]
+    assert after_entry.indexing_version != before_entry.indexing_version
+    assert after_entry.generation != before_entry.generation
+
+
+@pytest.mark.anyio
+async def test_custom_chunking_config_governs_chunk_count_during_sync(indexer):
+    source = indexer.settings.vault_root / "sample.md"
+    source.write_text("# Sample\n" + " ".join(f"w{i}" for i in range(25)), encoding="utf-8")
+    assert (await indexer.sync()).added == 1
+    assert len(await points(indexer)) == 1
+
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "chunking:",
+                "  max_tokens: 10",
+                "  overlap_tokens: 2",
+                "  embedding_prefix:",
+                "    enabled: false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
+    expected = chunk_document(
+        parse_source(source, indexer.settings),
+        indexer.tokenizer,
+        chunking_config=indexer.settings.vault_config.chunking,
+    )
+    result = await indexer.sync()
+    assert (result.changed, result.failed) == (1, 0)
+    assert len(await points(indexer)) == len(expected) == 3
+
+
+@pytest.mark.anyio
+async def test_custom_sidecar_suffix_triggers_incremental_reindex(indexer):
+    (indexer.settings.vault_root / "sample.md").unlink()
+    source = indexer.settings.vault_root / "sample.txt"
+    source.write_text("Same body", encoding="utf-8")
+
+    (indexer.settings.project_root / ".knowledge.yaml").write_text(
+        "metadata:\n  sidecar_suffix: '.sidecar.yaml'\n",
+        encoding="utf-8",
+    )
+    indexer.settings = replace(indexer.settings, vault_config=None)
+    sidecar = source.with_name("sample.txt.sidecar.yaml")
+    sidecar.write_text("title: Initial Sidecar\n", encoding="utf-8")
+
+    assert (await indexer.sync()).added == 1
+    before = (await points(indexer))[0]
+    assert before.payload["metadata"]["security_level"] == "public"
+    assert before.payload["embedding_text"] == "Initial Sidecar\nSame body"
+
+    source.with_name("sample.txt.meta.yaml").write_text("security: private\n", encoding="utf-8")
+    assert (await indexer.sync()).unchanged == 1
+
+    sidecar.write_text("title: Updated Sidecar\nsecurity: private\n", encoding="utf-8")
+    result = await indexer.sync()
+    assert (result.changed, result.failed) == (1, 0)
+    after = (await points(indexer))[0]
+    assert after.id != before.id
+    assert after.payload["metadata"]["security_level"] == "private"
+    assert after.payload["embedding_text"] == "Updated Sidecar\nSame body"

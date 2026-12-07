@@ -12,7 +12,7 @@ from qdrant_client import models
 
 from .config import Settings
 from .documents import Chunk, SourceDocument, chunk_document, discover_sources, parse_source
-from .qdrant_store import BM25_OPTIONS, KnowledgeStore
+from .qdrant_store import KnowledgeStore
 from .state import Manifest, ManifestEntry, OperationLog, async_index_lock, run_blocking
 
 
@@ -217,7 +217,7 @@ class KnowledgeIndexer:
                 if info.config.metadata != {
                     "schema_version": 1, "vault_id": str(self.store.vault_id),
                     "dense_model": self.settings.dense_model, "bm25_model": "qdrant/bm25",
-                    "bm25_options": BM25_OPTIONS,
+                    "bm25_options": self.settings.vault_config.retrieval.bm25_options(),
                 }:
                     summary.blocked_sources = max(1, len(completed))
                     return summary
@@ -370,7 +370,11 @@ class KnowledgeIndexer:
             raise EmbeddingTextBackfillError(summary)
 
     def _chunks(self, document: SourceDocument) -> list[Chunk]:
-        return chunk_document(document, self.tokenizer, max_tokens=400, overlap_tokens=60)
+        return chunk_document(
+            document,
+            self.tokenizer,
+            chunking_config=self.settings.vault_config.chunking,
+        )
 
     def _sources(self) -> dict[str, Path]:
         root = self.settings.vault_root.resolve()
@@ -401,22 +405,22 @@ class KnowledgeIndexer:
             "metadata_stats": tuple(metadata_stat(candidate) for candidate in self._metadata_paths(path)),
         }
 
-    def _metadata_paths(self, path: Path) -> tuple[Path, Path]:
-        return path.with_name(path.name + ".meta.yaml"), self.settings.project_root / ".knowledge-types.yaml"
+    def _metadata_paths(self, path: Path) -> tuple[Path, ...]:
+        return (path.with_name(path.name + self.settings.vault_config.metadata.sidecar_suffix),)
 
     def _metadata_inputs(self, path: Path) -> dict[str, Any]:
-        sidecar, types = self._metadata_paths(path)
+        (sidecar,) = self._metadata_paths(path)
         return {
             "sidecar_hash": sha256(sidecar.read_bytes()).hexdigest() if sidecar.is_file() else None,
-            "classification_hash": sha256(types.read_bytes()).hexdigest() if types.is_file() else None,
         }
 
     def _indexing_inputs(self) -> dict[str, Any]:
         return {
             "parser_chunker_schema": PARSER_CHUNKER_SCHEMA,
+            "vault_config_hash": self.settings.vault_config.indexing_fingerprint(),
             "dense_model": self.settings.dense_model,
             "bm25_model": "qdrant/bm25",
-            "bm25_options": BM25_OPTIONS,
+            "bm25_options": self.settings.vault_config.retrieval.bm25_options(),
             **({"embedding_precision": self.embedding_precision} if self.embedding_precision is not None else {}),
         }
 
