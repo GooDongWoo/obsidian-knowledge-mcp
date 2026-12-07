@@ -3,6 +3,8 @@ from hashlib import sha256
 import os
 from pathlib import Path
 
+from .vault_config import VaultConfig, load_vault_config
+
 
 DENSE_MODELS = (
     "dragonkue/BGE-m3-ko",
@@ -71,6 +73,8 @@ class Settings:
     qdrant_native_storage: Path | None = None
     inference_precision: str = "auto"
     daemon_idle_timeout_minutes: int = 0
+    config_path: Path | None = None
+    vault_config: VaultConfig | None = None
 
     def __post_init__(self) -> None:
         if self.inference_precision not in ("auto", "float32"):
@@ -103,6 +107,19 @@ class Settings:
                 raise ValueError("onnx_gpu_mem_limit must be positive bytes")
         if self.onnx_arena_extend_strategy not in ("kNextPowerOfTwo", "kSameAsRequested"):
             raise ValueError("onnx_arena_extend_strategy must be kNextPowerOfTwo or kSameAsRequested")
+        if self.config_path is not None:
+            candidate = Path(self.config_path).expanduser()
+            if not candidate.is_absolute():
+                candidate = self.project_root / candidate
+            object.__setattr__(self, "config_path", candidate.resolve())
+        if self.vault_config is None:
+            object.__setattr__(
+                self,
+                "vault_config",
+                load_vault_config(self.project_root, config_path=self.config_path),
+            )
+        elif not isinstance(self.vault_config, VaultConfig):
+            raise ValueError("vault_config must be a VaultConfig instance")
 
     @property
     def project_dir(self) -> Path:
@@ -117,7 +134,13 @@ class Settings:
         return Path.home() / ".knowledge-qdrant" / sha256(identity.encode()).hexdigest()[:12]
 
     @classmethod
-    def from_paths(cls, *, vault_root: Path, project_root: Path) -> "Settings":
+    def from_paths(
+        cls,
+        *,
+        vault_root: Path,
+        project_root: Path,
+        config_path: Path | None = None,
+    ) -> "Settings":
         vault_root = Path(vault_root).resolve()
         project_root = Path(project_root).resolve()
         return cls(
@@ -128,6 +151,7 @@ class Settings:
             dense_model=cls.DEFAULT_DENSE_MODEL,
             client_name="test",
             project_root=project_root,
+            config_path=config_path,
         )
 
     @classmethod
@@ -149,6 +173,7 @@ class Settings:
         dense_model = os.environ.get("KNOWLEDGE_DENSE_MODEL", cls.DEFAULT_DENSE_MODEL)
         if dense_model not in DENSE_MODELS:
             raise ValueError(f"KNOWLEDGE_DENSE_MODEL must be one of {DENSE_MODELS}")
+        raw_config_path = os.environ.get("KNOWLEDGE_CONFIG_PATH")
         return cls(
             vault_root=vault_root,
             runtime_dir=project_root / ".knowledge",
@@ -171,4 +196,5 @@ class Settings:
             onnx_intra_op_num_threads=int(os.environ.get("KNOWLEDGE_ONNX_INTRA_OP_NUM_THREADS", "4")),
             inference_precision=os.environ.get("KNOWLEDGE_INFERENCE_PRECISION", "auto"),
             daemon_idle_timeout_minutes=int(os.environ.get("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "0")),
+            config_path=Path(raw_config_path) if raw_config_path else None,
         )
