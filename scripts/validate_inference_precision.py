@@ -314,8 +314,8 @@ def runtime_evidence(device):
 
 
 def filter_violations(query, rows):
-    from datetime import datetime
-    from knowledge_mcp.documents import SEOUL
+    from datetime import datetime, timedelta, timezone
+    seoul = timezone(timedelta(hours=9))
     filters = query.get("filters", {})
     count = 0
     for row in rows:
@@ -325,7 +325,7 @@ def filter_violations(query, rows):
         for field in ("created", "modified"):
             if field + "_from" not in filters and field + "_to" not in filters:
                 continue
-            day = datetime.fromisoformat(row[field + "_at"]).astimezone(SEOUL).date().isoformat()
+            day = datetime.fromisoformat(row[field + "_at"]).astimezone(seoul).date().isoformat()
             invalid |= field + "_from" in filters and day < filters[field + "_from"]
             invalid |= field + "_to" in filters and day > filters[field + "_to"]
         count += bool(invalid)
