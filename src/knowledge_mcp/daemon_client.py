@@ -368,6 +368,8 @@ def format_status_text(payload: dict[str, Any]) -> str:
         f"state: {payload.get('state', 'unknown')} (phase: {payload.get('phase', 'unknown')})",
         f"collection: {payload.get('collection')} | status: {payload.get('status')} | point_count: {payload.get('point_count')}",
     ]
+    if payload.get("config_source"):
+        lines.append(f"config_source: {payload['config_source']}")
     if payload.get("last_error"):
         lines.append(f"last_error: {payload['last_error']}")
     if payload.get("warmup_error"):

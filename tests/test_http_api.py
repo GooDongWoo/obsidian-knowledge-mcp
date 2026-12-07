@@ -411,3 +411,62 @@ async def test_api_sync_internal_error_returns_500_without_leaking_payload(tmp_p
             assert sync_resp.status_code == 500
             assert sync_resp.json()["code"] == "sync_failed"
             assert "sensitive" not in sync_resp.text
+
+
+@pytest.mark.anyio
+async def test_api_find_uses_vault_config_limits_and_status_reports_config_source(tmp_path, monkeypatch):
+    secret_dir = tmp_path / "secret_cfg_dir"
+    secret_dir.mkdir()
+    custom_cfg = secret_dir / "custom.yaml"
+    custom_cfg.write_text(
+        "retrieval:\n  default_limit: 3\n  max_limit: 30\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_paths(
+        vault_root=tmp_path / "vault",
+        project_root=tmp_path / "project",
+        config_path=custom_cfg,
+    )
+    recorded_requests = []
+
+    class RecordingStore(FakeStore):
+        async def hybrid_search(self, request):
+            recorded_requests.append(request)
+            return await super().hybrid_search(request)
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (RecordingStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    async with serve_http(application.mcp) as mcp_url:
+        base = _api_base(mcp_url)
+        async with httpx2.AsyncClient() as http:
+            with anyio.fail_after(3):
+                while (await http.get(f"{base}/api/status")).json()["state"] != "ready":
+                    await anyio.sleep(0.01)
+
+            status_resp = await http.get(f"{base}/api/status")
+            assert status_resp.status_code == 200
+            assert status_resp.json()["config_source"] == "custom_file"
+            assert "secret_cfg_dir" not in status_resp.text
+            assert "custom.yaml" not in status_resp.text
+
+            default_find = await http.post(f"{base}/api/find", json={"query": "ok"})
+            assert default_find.status_code == 200
+            assert recorded_requests[-1].limit == 3
+
+            expanded_find = await http.post(f"{base}/api/find", json={"query": "ok", "limit": 25})
+            assert expanded_find.status_code == 200
+            assert recorded_requests[-1].limit == 25
+
+            over_limit = await http.post(f"{base}/api/find", json={"query": "ok", "limit": 31})
+            assert over_limit.status_code == 422
+            assert over_limit.json()["code"] == "validation_error"

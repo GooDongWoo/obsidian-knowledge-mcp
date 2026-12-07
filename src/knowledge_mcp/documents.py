@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, tzinfo
 import os
 from pathlib import Path
 import re
@@ -27,8 +27,6 @@ from .vault_config import (
 )
 
 
-# Retained temporarily until Task 5 updates search.py to use VaultConfig.metadata.tzinfo.
-SEOUL = timezone(timedelta(hours=9))
 SOURCE_SUFFIXES = {".md", ".txt", ".pdf"}
 HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")

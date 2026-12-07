@@ -231,6 +231,13 @@ async def test_inventory_orphan_cleanup_preserves_integer_point_ids(store):
 async def test_filtered_rrf_and_per_source_cap(store, monkeypatch):
     from knowledge_mcp.search import SearchRequest
 
+    store.settings.project_root.mkdir(parents=True, exist_ok=True)
+    (store.settings.project_root / ".knowledge.yaml").write_text(
+        'metadata:\n  timezone: "+09:00"\n',
+        encoding="utf-8",
+    )
+    store.settings = replace(store.settings, vault_config=None)
+
     for name, changes in [
         ("match.md", {}), ("private.md", {"security_level": "private"}),
         ("wrong_type.md", {"document_type": "diary"}),
@@ -371,6 +378,22 @@ async def test_metadata_generation_preserves_file_hash_and_old_points_until_clea
 
 @pytest.mark.anyio
 async def test_code_blocks_and_related_links_round_trip(store):
+    store.settings.project_root.mkdir(parents=True, exist_ok=True)
+    (store.settings.project_root / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "markdown:",
+                "  related_sections:",
+                '    headings: ["연결된 지식"]',
+                '    strip_leading_prefixes: ["🔗"]',
+                '    strip_trailing_suffixes: ["(Links)"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    store.settings = replace(store.settings, vault_config=None)
+
     path = store.settings.vault_root / "note.md"
     path.write_text(
         "\n".join(
@@ -451,3 +474,213 @@ async def test_legacy_and_malformed_code_blocks_metadata_defaults_safely(
     candidate, = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파"))
     assert candidate.code_blocks == expected_blocks
     assert candidate.related_links_lines == expected_related
+
+
+@pytest.mark.anyio
+async def test_custom_bm25_options_recorded_and_enforced(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text(
+        "retrieval:\n  bm25:\n    tokenizer: word\n    language: english\n",
+        encoding="utf-8",
+    )
+    collection = "knowledge_bm25_" + uuid4().hex
+    settings = replace(
+        Settings.from_paths(vault_root=vault, project_root=project),
+        collection_name=collection,
+    )
+    store = await make_store(settings)
+    observed_queries = []
+    try:
+        await store.ensure_schema()
+        info = await store.client.get_collection(collection)
+        assert info.config.metadata["bm25_options"] == {"tokenizer": "word", "language": "english"}
+
+        original_upsert = store.client.upsert
+        upserted_points = []
+
+        async def spy_upsert(collection_name, points, **kwargs):
+            upserted_points.extend(points)
+            return await original_upsert(collection_name, points, **kwargs)
+
+        original_query_points = store.client.query_points
+
+        async def spy_query_points(*args, **kwargs):
+            observed_queries.append(kwargs)
+            return await original_query_points(*args, **kwargs)
+
+        monkeypatch.setattr(store.client, "upsert", spy_upsert)
+        monkeypatch.setattr(store.client, "query_points", spy_query_points)
+
+        await store.replace_generation("note.md", "g1", [chunk("note.md", "alpha project")], file_hash="a" * 64)
+        assert upserted_points[0].vector["bm25"].options == {"tokenizer": "word", "language": "english"}
+
+        candidates = await store.hybrid_candidates(SearchRequest(query="alpha"))
+        assert len(candidates) == 1
+        assert observed_queries[0]["prefetch"][1].query.options == {"tokenizer": "word", "language": "english"}
+
+        # Different bm25 options on an existing collection must fail schema verification.
+        other_project = tmp_path / "other_project"
+        other_project.mkdir()
+        mismatch_settings = replace(
+            Settings.from_paths(vault_root=vault, project_root=other_project),
+            collection_name=collection,
+        )
+        mismatch_store = await make_store(mismatch_settings)
+        try:
+            with pytest.raises(ValueError, match="schema mismatch"):
+                await mismatch_store.ensure_schema()
+        finally:
+            await mismatch_store.client.close()
+    finally:
+        if await store.client.collection_exists(collection):
+            await store.client.delete_collection(collection)
+        await store.client.close()
+
+
+@pytest.mark.anyio
+async def test_custom_retrieval_tuning_applies_prefetch_rerank_cap_and_source_limit(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text(
+        "\n".join(
+            [
+                "retrieval:",
+                "  prefetch_limit: 5",
+                "  rerank_candidates: 3",
+                "  max_chunks_per_source: 3",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    collection = "knowledge_tuning_" + uuid4().hex
+    settings = replace(
+        Settings.from_paths(vault_root=vault, project_root=project),
+        collection_name=collection,
+    )
+    store = await make_store(settings)
+    try:
+        await store.ensure_schema()
+        await store.replace_generation(
+            "doc_a.md",
+            "g1",
+            [chunk("doc_a.md", f"프로젝트 알파 chunk {i}", chunk_index=i) for i in range(4)],
+            file_hash="a" * 64,
+        )
+        await store.replace_generation(
+            "doc_b.md",
+            "g1",
+            [chunk("doc_b.md", f"프로젝트 알파 other {i}", chunk_index=i) for i in range(2)],
+            file_hash="b" * 64,
+        )
+
+        observed = []
+        original_query_points = store.client.query_points
+
+        async def spy_query_points(*args, **kwargs):
+            observed.append(kwargs)
+            return await original_query_points(*args, **kwargs)
+
+        monkeypatch.setattr(store.client, "query_points", spy_query_points)
+        candidates = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파", limit=10))
+        assert [branch.limit for branch in observed[0]["prefetch"]] == [5, 5]
+        assert observed[0]["limit"] == 3
+        assert len(candidates) == 3
+
+        (project / ".knowledge.yaml").write_text(
+            "\n".join(
+                [
+                    "retrieval:",
+                    "  prefetch_limit: 10",
+                    "  rerank_candidates: 7",
+                    "  max_chunks_per_source: 3",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        store.settings = replace(store.settings, vault_config=None)
+        results = await store.hybrid_search(SearchRequest(query="프로젝트 알파", limit=10))
+        assert [branch.limit for branch in observed[1]["prefetch"]] == [10, 10]
+        assert observed[1]["limit"] == 7
+        assert sum(1 for item in results if item.source_path == "doc_a.md") == 3
+        assert sum(1 for item in results if item.source_path == "doc_b.md") == 2
+
+        # Re-load with max_chunks_per_source: 1 on the same collection.
+        (project / ".knowledge.yaml").write_text(
+            "retrieval:\n  prefetch_limit: 10\n  rerank_candidates: 7\n  max_chunks_per_source: 1\n",
+            encoding="utf-8",
+        )
+        store.settings = replace(store.settings, vault_config=None)
+        capped = await store.hybrid_search(SearchRequest(query="프로젝트 알파", limit=10))
+        assert sum(1 for item in capped if item.source_path == "doc_a.md") == 1
+        assert sum(1 for item in capped if item.source_path == "doc_b.md") == 1
+    finally:
+        if await store.client.collection_exists(collection):
+            await store.client.delete_collection(collection)
+        await store.client.close()
+
+
+@pytest.mark.anyio
+async def test_search_filter_and_qdrant_boundaries_follow_configured_timezone(tmp_path):
+    from datetime import date, timedelta, timezone
+    from knowledge_mcp.search import search_filter
+
+    req = SearchRequest(
+        query="q",
+        created_from=date(2025, 3, 1),
+        created_to=date(2025, 3, 1),
+    )
+    utc_filter = search_filter(req, tzinfo=timezone.utc)
+    assert utc_filter.must[1].range.gte.utcoffset() == timedelta(0)
+    assert utc_filter.must[1].range.lte.utcoffset() == timedelta(0)
+
+    seoul = timezone(timedelta(hours=9))
+    seoul_filter = search_filter(req, tzinfo=seoul)
+    assert seoul_filter.must[1].range.gte.utcoffset() == timedelta(hours=9)
+    assert seoul_filter.must[1].range.lte.utcoffset() == timedelta(hours=9)
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text("metadata:\n  timezone: 'UTC'\n", encoding="utf-8")
+    collection = "knowledge_tz_" + uuid4().hex
+    settings = replace(
+        Settings.from_paths(vault_root=vault, project_root=project),
+        collection_name=collection,
+    )
+    store = await make_store(settings)
+    try:
+        await store.ensure_schema()
+        # 2025-03-01T20:00:00+00:00 is March 1 in UTC, but March 2 05:00 in +09:00.
+        await store.replace_generation(
+            "boundary.md",
+            "g1",
+            [chunk("boundary.md", created_at="2025-03-01T20:00:00+00:00")],
+            file_hash="a" * 64,
+        )
+        march1_utc = await store.hybrid_search(
+            SearchRequest(query="프로젝트 알파", created_from="2025-03-01", created_to="2025-03-01")
+        )
+        assert [item.source_path for item in march1_utc] == ["boundary.md"]
+
+        (project / ".knowledge.yaml").write_text("metadata:\n  timezone: '+09:00'\n", encoding="utf-8")
+        store.settings = replace(store.settings, vault_config=None)
+        march1_seoul = await store.hybrid_search(
+            SearchRequest(query="프로젝트 알파", created_from="2025-03-01", created_to="2025-03-01")
+        )
+        assert march1_seoul == []
+        march2_seoul = await store.hybrid_search(
+            SearchRequest(query="프로젝트 알파", created_from="2025-03-02", created_to="2025-03-02")
+        )
+        assert [item.source_path for item in march2_seoul] == ["boundary.md"]
+    finally:
+        if await store.client.collection_exists(collection):
+            await store.client.delete_collection(collection)
+        await store.client.close()

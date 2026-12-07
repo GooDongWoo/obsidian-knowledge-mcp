@@ -416,3 +416,61 @@ async def test_reranker_batch_reaches_predict(tmp_path, monkeypatch, batch, expe
     ranked = await reranker.rerank("synthetic", [result("a", "one", .9), result("b", "two", .1)])
     assert [item.point_id for item in ranked] == ["b", "a"]
     assert calls == [expected]
+
+
+@pytest.mark.anyio
+async def test_custom_rerank_candidates_and_max_chunks_per_source(monkeypatch):
+    from knowledge_mcp.retrieval import MultiModelStore
+    from knowledge_mcp.vault_config import RetrievalConfig
+
+    seen_batches = []
+
+    class CrossEncoder:
+        def __init__(self, name, *, device, model_kwargs):
+            pass
+
+        def predict(self, pairs, *, batch_size, convert_to_tensor):
+            seen_batches.append([doc for _, doc in pairs])
+            return torch.arange(len(pairs), dtype=torch.float32)
+
+    monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
+    candidates = [result(str(i), "one.md", 1 / (i + 1)) for i in range(8)]
+    store = MultiModelStore(
+        {"dragonkue/BGE-m3-ko": CandidateStore(candidates)},
+        retrieval_config=RetrievalConfig(rerank_candidates=5, max_chunks_per_source=3),
+    )
+    found = await store.hybrid_search(SearchRequest(query="q", limit=10))
+    assert seen_batches == [["0", "1", "2", "3", "4"]]
+    assert [item.point_id for item in found] == ["4", "3", "2"]
+
+    capped_store = MultiModelStore(
+        {"dragonkue/BGE-m3-ko": CandidateStore(candidates)},
+        FakeReranker(),
+        retrieval_config=RetrievalConfig(rerank_candidates=4, max_chunks_per_source=1),
+    )
+    capped = await capped_store.hybrid_search(SearchRequest(query="q", limit=10))
+    assert [item.point_id for item in capped] == ["3"]
+
+
+@pytest.mark.anyio
+async def test_multimodel_store_derives_retrieval_config_from_store_settings(tmp_path):
+    from knowledge_mcp.config import Settings
+    from knowledge_mcp.retrieval import MultiModelStore
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text(
+        "retrieval:\n  rerank_candidates: 3\n  max_chunks_per_source: 1\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_paths(vault_root=vault, project_root=project)
+    candidate_store = CandidateStore([result(str(i), "one.md", 1 / (i + 1)) for i in range(5)])
+    candidate_store.settings = settings
+
+    store = MultiModelStore({"dragonkue/BGE-m3-ko": candidate_store}, FakeReranker())
+    found = await store.hybrid_search(SearchRequest(query="q", limit=10))
+    assert store.retrieval_config.rerank_candidates == 3
+    assert store.retrieval_config.max_chunks_per_source == 1
+    assert [item.point_id for item in found] == ["2"]
