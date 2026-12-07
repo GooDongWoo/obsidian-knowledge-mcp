@@ -13,6 +13,7 @@ from mcp.types import TextContent
 
 from .config import Settings
 from .state import OperationLog, run_blocking
+from .vault_config import VaultConfig
 
 
 @dataclass(slots=True)
@@ -26,6 +27,9 @@ class KnowledgeApplication:
     index_snapshot: dict[str, Any] = field(default_factory=dict)
     daemon_runtime: Any = None
 
+    def _vault_config(self) -> VaultConfig:
+        return getattr(self.settings, "vault_config", None) or VaultConfig.default()
+
     async def find(
         self,
         *,
@@ -37,7 +41,7 @@ class KnowledgeApplication:
         modified_from: Any = None,
         modified_to: Any = None,
         include_private: bool = False,
-        limit: int = 8,
+        limit: int | None = None,
         embedding_model: Literal["dragonkue/BGE-m3-ko"] | None = None,
         rerank: bool = True,
     ) -> list[dict[str, Any]]:
@@ -52,18 +56,23 @@ class KnowledgeApplication:
                     raise ToolError("Initialization failed; inspect knowledge-index-status.")
                 raise ToolError("Server is starting; retry shortly.")
 
-        request = SearchRequest(
-            query=query,
-            document_type=document_type,
-            file_type=file_type,
-            created_from=created_from,
-            created_to=created_to,
-            modified_from=modified_from,
-            modified_to=modified_to,
-            include_private=include_private,
-            limit=limit,
-            embedding_model=self.settings.dense_model if embedding_model is None else embedding_model,
-            rerank=rerank,
+        retrieval = self._vault_config().retrieval
+        effective_limit = retrieval.default_limit if limit is None else limit
+        request = SearchRequest.model_validate(
+            {
+                "query": query,
+                "document_type": document_type,
+                "file_type": file_type,
+                "created_from": created_from,
+                "created_to": created_to,
+                "modified_from": modified_from,
+                "modified_to": modified_to,
+                "include_private": include_private,
+                "limit": effective_limit,
+                "embedding_model": self.settings.dense_model if embedding_model is None else embedding_model,
+                "rerank": rerank,
+            },
+            context={"max_limit": retrieval.max_limit},
         )
         started = time.perf_counter()
         try:
@@ -89,6 +98,7 @@ class KnowledgeApplication:
             # Qdrant request is blocked. The writer publishes completed results.
             return {
                 "collection": self.settings.collection_name, "dense_model": self.settings.dense_model,
+                "config_source": self._vault_config().config_source,
                 **self.index_snapshot,
                 **self.runtime_status,
                 **self.embedding_status(),
@@ -131,7 +141,11 @@ class KnowledgeApplication:
 
     async def read_index_status(self) -> dict[str, Any]:
         result = dict(await run_blocking(self.operation_log.index_status))
-        result.update({"collection": self.settings.collection_name, "dense_model": self.settings.dense_model})
+        result.update({
+            "collection": self.settings.collection_name,
+            "dense_model": self.settings.dense_model,
+            "config_source": self._vault_config().config_source,
+        })
         if hasattr(self.store, "stores"):
             models = {}
             for model_name, store in self.store.stores.items():
@@ -174,6 +188,7 @@ def create_application(settings: Settings, store: Any = None, operation_log: Ope
                        *, lifespan=None) -> KnowledgeApplication:
     mcp = FastMCP("obsidian-knowledge", lifespan=lifespan)
     application = KnowledgeApplication(settings, store, operation_log, mcp)
+    default_limit = application._vault_config().retrieval.default_limit
 
     @mcp.tool(
         name="qdrant-find",
@@ -191,7 +206,7 @@ def create_application(settings: Settings, store: Any = None, operation_log: Ope
         modified_from: str | None = None,
         modified_to: str | None = None,
         include_private: bool = False,
-        limit: int = 8,
+        limit: int | None = default_limit,
         embedding_model: Literal["dragonkue/BGE-m3-ko"] | None = None,
         rerank: bool = True,
     ) -> list[dict[str, Any]]:

@@ -266,3 +266,86 @@ async def test_find_tool_exposes_code_blocks_and_related_links_without_logging_t
     db_text = application.operation_log.database_text_for_test()
     for sensitive in ("포인터 검색", "note.md", "본문 내용", "L10-L14 (python)", "L20-L26", "internal title"):
         assert sensitive not in db_text
+
+
+@pytest.mark.anyio
+async def test_find_uses_configured_default_limit_and_enforces_max_limit(tmp_path):
+    from fastmcp import Client
+    from mcp.shared.exceptions import MCPError
+    from pydantic import ValidationError
+    from knowledge_mcp.server import create_application
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text(
+        "retrieval:\n  default_limit: 3\n  max_limit: 30\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_paths(vault_root=vault, project_root=project)
+
+    class RecordingStore(FakeStore):
+        async def hybrid_search(self, request):
+            self.request = request
+            return await super().hybrid_search(request)
+
+    store = RecordingStore()
+    application = create_application(settings, store, OperationLog(settings.runtime_dir))
+
+    await application.find(query="검색")
+    assert store.request.limit == 3
+
+    await application.find(query="검색", limit=25)
+    assert store.request.limit == 25
+
+    with pytest.raises(ValidationError):
+        await application.find(query="검색", limit=31)
+
+    async with Client(application.mcp) as client:
+        await client.call_tool("qdrant-find", {"query": "검색"})
+        assert store.request.limit == 3
+
+        await client.call_tool("qdrant-find", {"query": "검색", "limit": None})
+        assert store.request.limit == 3
+
+        await client.call_tool("qdrant-find", {"query": "검색", "limit": 25})
+        assert store.request.limit == 25
+
+        with pytest.raises(MCPError) as exc:
+            await client.call_tool("qdrant-find", {"query": "검색", "limit": 31})
+        assert exc.value.code == -32602
+
+
+@pytest.mark.anyio
+async def test_status_exposes_config_source_without_host_paths(tmp_path):
+    import json
+    from knowledge_mcp.server import create_application
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+
+    default_settings = Settings.from_paths(vault_root=vault, project_root=project)
+    default_app = create_application(default_settings, FakeStore(), OperationLog(default_settings.runtime_dir))
+    assert (await default_app.status())["config_source"] == "defaults"
+    default_app.runtime_status = {"state": "ready"}
+    assert (await default_app.status())["config_source"] == "defaults"
+
+    (project / ".knowledge.yaml").write_text("types:\n  default: note\n", encoding="utf-8")
+    file_settings = Settings.from_paths(vault_root=vault, project_root=project)
+    file_app = create_application(file_settings, FakeStore(), OperationLog(file_settings.runtime_dir))
+    assert (await file_app.status())["config_source"] == "file"
+
+    secret_dir = tmp_path / "secret_host_dir"
+    secret_dir.mkdir()
+    custom_file = secret_dir / "custom_vault.yaml"
+    custom_file.write_text("types:\n  default: custom\n", encoding="utf-8")
+    custom_settings = Settings.from_paths(vault_root=vault, project_root=project, config_path=custom_file)
+    custom_app = create_application(custom_settings, FakeStore(), OperationLog(custom_settings.runtime_dir))
+    custom_status = await custom_app.status()
+    assert custom_status["config_source"] == "custom_file"
+    serialized = json.dumps(custom_status)
+    assert "secret_host_dir" not in serialized
+    assert "custom_vault.yaml" not in serialized

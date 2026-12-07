@@ -12,6 +12,7 @@ from .config import Settings
 from .documents import Chunk
 from .embedding_protocol import EmbeddingProvider
 from .search import SearchRequest, SearchResult, search_filter, usable_embedding_text
+from .vault_config import VaultConfig
 
 
 DENSE_SIZE = 1024
@@ -58,12 +59,16 @@ class KnowledgeStore:
         # It does not select a cloud endpoint or perform local FastEmbed BM25.
         self.client = AsyncQdrantClient(url=settings.qdrant_url, cloud_inference=True)
 
+    def _vault_config(self) -> VaultConfig:
+        return self.settings.vault_config or VaultConfig.default()
+
     async def ensure_schema(self) -> None:
         name = self.settings.collection_name
+        bm25_options = self._vault_config().retrieval.bm25_options()
         metadata = {
             "schema_version": 1, "vault_id": str(self.vault_id),
             "dense_model": self.settings.dense_model,
-            "bm25_model": "qdrant/bm25", "bm25_options": BM25_OPTIONS,
+            "bm25_model": "qdrant/bm25", "bm25_options": bm25_options,
         }
         if self.embedding_provider.get_vector_size() != DENSE_SIZE:
             raise ValueError("Dense model requires 1024-dimensional embeddings")
@@ -115,6 +120,7 @@ class KnowledgeStore:
         embeddings = await self.embedding_provider.embed_documents([c.embedding_text for c in chunks])
         if len(embeddings) != len(chunks):
             raise ValueError("embedding provider did not return every chunk")
+        bm25_options = self._vault_config().retrieval.bm25_options()
         points = []
         for chunk, dense in zip(chunks, embeddings):
             if len(dense) != DENSE_SIZE:
@@ -127,7 +133,7 @@ class KnowledgeStore:
             payload = {"document": document, "embedding_text": embedding_text, "metadata": metadata}
             points.append(models.PointStruct(id=point_id, payload=payload, vector={
                 "dense": dense,
-                "bm25": models.Document(text=document, model="qdrant/bm25", options=BM25_OPTIONS),
+                "bm25": models.Document(text=document, model="qdrant/bm25", options=bm25_options),
             }))
         BATCH_SIZE = 64
         for i in range(0, len(points), BATCH_SIZE):
@@ -197,18 +203,23 @@ class KnowledgeStore:
                                      models.PointIdsList(points=orphans[start:start + 256]), wait=True)
 
     async def hybrid_candidates(self, request: SearchRequest) -> list[SearchResult]:
-        """Return up to 40 filtered RRF candidates before source limits or reranking."""
-        filters = search_filter(request)
+        """Return up to rerank_candidates filtered RRF candidates before source limits or reranking."""
+        vault_config = self._vault_config()
+        retrieval = vault_config.retrieval
+        bm25_options = retrieval.bm25_options()
+        filters = search_filter(request, tzinfo=vault_config.metadata.tzinfo)
         dense = await self.embedding_provider.embed_query(request.query)
         response = await self.client.query_points(
             self.settings.collection_name,
             prefetch=[
-                models.Prefetch(query=dense, using="dense", filter=filters, limit=20),
-                models.Prefetch(query=models.Document(text=request.query, model="qdrant/bm25", options=BM25_OPTIONS),
-                                using="bm25", filter=filters, limit=20),
+                models.Prefetch(query=dense, using="dense", filter=filters, limit=retrieval.prefetch_limit),
+                models.Prefetch(
+                    query=models.Document(text=request.query, model="qdrant/bm25", options=bm25_options),
+                    using="bm25", filter=filters, limit=retrieval.prefetch_limit,
+                ),
             ],
             query=models.FusionQuery(fusion=models.Fusion.RRF), query_filter=filters,
-            limit=40, with_payload=True,
+            limit=retrieval.rerank_candidates, with_payload=True,
         )
         candidates = []
         for point in response.points:
@@ -236,11 +247,12 @@ class KnowledgeStore:
         return candidates
 
     async def hybrid_search(self, request: SearchRequest) -> list[SearchResult]:
+        max_chunks_per_source = self._vault_config().retrieval.max_chunks_per_source
         results = []
         source_counts = Counter()
         for candidate in await self.hybrid_candidates(request):
             source = candidate.source_path
-            if source_counts[source] >= 2:
+            if source_counts[source] >= max_chunks_per_source:
                 continue
             source_counts[source] += 1
             results.append(candidate)

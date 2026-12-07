@@ -67,7 +67,8 @@ def _dependencies(settings: Settings, *, existing_index_only: bool = False):
             manifest=Manifest(settings.runtime_dir, selected.collection_name, read_only=existing_index_only),
             operation_log=log,
         )
-    return MultiModelStore(stores, LocalReranker(settings=settings)), log, indexers
+    retrieval_config = settings.vault_config.retrieval if settings.vault_config is not None else None
+    return MultiModelStore(stores, LocalReranker(settings=settings), retrieval_config=retrieval_config), log, indexers
 
 
 def _split_csv_values(values: list[str] | None) -> list[str] | None:
@@ -90,7 +91,7 @@ def _parser() -> argparse.ArgumentParser:
     # find command
     find_parser = subparsers.add_parser("find", help="Search the Vault via the running daemon")
     find_parser.add_argument("query", nargs="+", help="Search query text")
-    find_parser.add_argument("-n", "--limit", type=int, default=8, help="Max results (1-20)")
+    find_parser.add_argument("-n", "--limit", type=int, default=None, help="Max results (defaults to configured retrieval.default_limit)")
     find_parser.add_argument("-t", "--document-type", action="append", help="Filter by document_type (repeatable or comma-separated)")
     find_parser.add_argument("-f", "--file-type", action="append", help="Filter by file_type (md, txt, pdf; repeatable or comma-separated)")
     find_parser.add_argument("--created-from", default=None, help="Filter created date from (YYYY-MM-DD)")
@@ -233,10 +234,11 @@ def main(argv: list[str] | None = None) -> int:
             if command == "find":
                 payload: dict[str, object] = {
                     "query": " ".join(args.query),
-                    "limit": args.limit,
                     "include_private": args.include_private,
                     "rerank": not args.no_rerank,
                 }
+                if args.limit is not None:
+                    payload["limit"] = args.limit
                 document_type = _split_csv_values(args.document_type)
                 if document_type is not None:
                     payload["document_type"] = document_type

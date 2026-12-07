@@ -1,12 +1,10 @@
 """Validated search inputs and the filter shared by both retrieval branches."""
 
-from datetime import date, datetime, time
+from datetime import date, datetime, time, tzinfo
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 from qdrant_client import models
-
-from .documents import SEOUL
 
 
 class SearchRequest(BaseModel):
@@ -22,13 +20,17 @@ class SearchRequest(BaseModel):
     modified_from: date | None = None
     modified_to: date | None = None
     include_private: bool = False
-    limit: int = Field(default=8, ge=1, le=20)
+    limit: int = Field(default=8, ge=1)
 
     @model_validator(mode="after")
-    def validate_request(self):
+    def validate_request(self, info: ValidationInfo):
         self.query = self.query.strip()
         if not self.query:
             raise ValueError("query must contain text")
+        raw_max = (info.context or {}).get("max_limit")
+        max_limit = 20 if raw_max is None else raw_max
+        if self.limit > max_limit:
+            raise ValueError(f"limit must be at most {max_limit}")
         for lower, upper in ((self.created_from, self.created_to), (self.modified_from, self.modified_to)):
             if lower and upper and lower > upper:
                 raise ValueError("date range must be ordered")
@@ -64,7 +66,8 @@ def usable_embedding_text(value: object) -> str | None:
     return None
 
 
-def search_filter(request: SearchRequest) -> models.Filter:
+def search_filter(request: SearchRequest, *, tzinfo: tzinfo | None = None) -> models.Filter:
+    effective_tz = tzinfo if tzinfo is not None else datetime.now().astimezone().tzinfo
     conditions = [models.FieldCondition(
         key="metadata.security_level",
         match=models.MatchAny(any=["public", "private"] if request.include_private else ["public"]),
@@ -78,9 +81,9 @@ def search_filter(request: SearchRequest) -> models.Filter:
         ("modified_at", request.modified_from, request.modified_to),
     ):
         if lower or upper:
-            # Date-only upper bounds include the entire Seoul calendar day.
+            # Date-only upper bounds include the entire calendar day in the configured timezone.
             conditions.append(models.FieldCondition(key=f"metadata.{field}", range=models.DatetimeRange(
-                gte=datetime.combine(lower, time.min, SEOUL) if lower else None,
-                lte=datetime.combine(upper, time.max, SEOUL) if upper else None,
+                gte=datetime.combine(lower, time.min, effective_tz) if lower else None,
+                lte=datetime.combine(upper, time.max, effective_tz) if upper else None,
             )))
     return models.Filter(must=conditions)

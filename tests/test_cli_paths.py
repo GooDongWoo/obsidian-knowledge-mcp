@@ -537,3 +537,91 @@ def test_cli_daemon_run_forwards_background_flag(tmp_path, monkeypatch):
         (settings, cli.DEFAULT_DAEMON_HOST, cli.DEFAULT_DAEMON_PORT, False),
     ]
 
+
+def test_cli_find_omits_limit_by_default_and_forwards_explicit_limit(monkeypatch, capsys):
+    from knowledge_mcp import cli
+
+    payloads = []
+
+    def fake_find(host, port, payload, **kwargs):
+        payloads.append(payload)
+        return {"result": []}
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
+
+    assert cli.main(["find", "기본값"]) == 0
+    capsys.readouterr()
+    assert "limit" not in payloads[-1]
+
+    assert cli.main(["find", "명시값", "-n", "12"]) == 0
+    capsys.readouterr()
+    assert payloads[-1]["limit"] == 12
+
+
+def test_format_status_text_displays_config_source(monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.daemon_client import format_status_text
+
+    text = format_status_text({
+        "state": "ready",
+        "phase": "idle",
+        "collection": "c1",
+        "status": "completed",
+        "point_count": 5,
+        "config_source": "file",
+    })
+    assert "config_source: file" in text
+
+    monkeypatch.setattr(
+        "knowledge_mcp.daemon_client.status_via_daemon",
+        lambda host, port, timeout: {
+            "state": "ready",
+            "phase": "idle",
+            "collection": "c1",
+            "point_count": 5,
+            "status": "completed",
+            "config_source": "custom_file",
+        },
+    )
+    assert cli.main(["status", "--text"]) == 0
+    assert "config_source: custom_file" in capsys.readouterr().out
+
+
+def test_cli_dependencies_forwards_retrieval_config_to_multimodel_store(tmp_path, monkeypatch):
+    from knowledge_mcp import cli, embeddings, indexer, qdrant_store, reranker, retrieval
+    from knowledge_mcp.config import Settings
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".knowledge.yaml").write_text(
+        "retrieval:\n  rerank_candidates: 15\n  max_chunks_per_source: 4\n",
+        encoding="utf-8",
+    )
+    settings = Settings.from_paths(vault_root=vault, project_root=project)
+
+    class FakeProvider:
+        effective_dtype = "float32"
+
+        def get_tokenizer(self):
+            return object()
+
+    monkeypatch.setattr(embeddings, "create_embedding_provider", lambda model, settings: FakeProvider())
+    monkeypatch.setattr(qdrant_store, "KnowledgeStore", lambda selected, provider: SimpleNamespace(settings=selected))
+    monkeypatch.setattr(indexer, "KnowledgeIndexer", lambda *a, **kw: object())
+    monkeypatch.setattr(reranker, "LocalReranker", lambda settings=None: object())
+
+    captured = {}
+
+    class SpyMultiModelStore:
+        def __init__(self, stores, reranker=None, *, retrieval_config=None):
+            captured["retrieval_config"] = retrieval_config
+
+    monkeypatch.setattr(retrieval, "MultiModelStore", SpyMultiModelStore)
+
+    cli._dependencies(settings)
+    assert captured["retrieval_config"] == settings.vault_config.retrieval
+    assert captured["retrieval_config"].rerank_candidates == 15
+    assert captured["retrieval_config"].max_chunks_per_source == 4
+

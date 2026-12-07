@@ -993,14 +993,26 @@ async def test_retrieval_bm25_change_reindexes_and_blocks_backfill(indexer):
         "retrieval:\n  bm25:\n    tokenizer: word\n    language: english\n",
         encoding="utf-8",
     )
-    indexer.settings = replace(indexer.settings, vault_config=None)
+    reloaded = replace(indexer.settings, vault_config=None)
+    indexer.settings = reloaded
+    indexer.store.settings = reloaded
     assert indexer._indexing_inputs()["bm25_options"] == {"tokenizer": "word", "language": "english"}
 
     blocked = await indexer.backfill_embedding_text()
     assert blocked.blocked_sources > 0
 
-    result = await indexer.sync()
-    assert (result.changed, result.failed) == (1, 0)
+    # Mutating BM25 options on an existing collection fails schema validation as intended.
+    mismatch = await indexer.sync()
+    assert (mismatch.changed, mismatch.failed) == (0, 1)
+    assert mismatch.error_codes == ["schema_check_failed"]
+
+    # Rebuilding or syncing into a new collection applies the new BM25 options and generation.
+    await indexer.store.client.delete_collection(indexer.settings.collection_name)
+    indexer.manifest.clear()
+    rebuilt = await indexer.sync()
+    assert (rebuilt.added, rebuilt.failed) == (1, 0)
+    info = await indexer.store.client.get_collection(indexer.settings.collection_name)
+    assert info.config.metadata["bm25_options"] == {"tokenizer": "word", "language": "english"}
     after_entry = indexer.manifest.completed_files()["sample.md"]
     assert after_entry.indexing_version != before_entry.indexing_version
     assert after_entry.generation != before_entry.generation
