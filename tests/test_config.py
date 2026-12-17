@@ -2,7 +2,16 @@ from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 import pytest
 
-from knowledge_mcp.config import Settings
+from knowledge_mcp.config import (
+    DEFAULT_DAEMON_HOST,
+    DEFAULT_DAEMON_PORT,
+    Settings,
+    is_loopback_host,
+    is_wildcard_host,
+    normalize_daemon_base_url,
+    parse_allowed_hosts,
+    resolve_local_connect_host,
+)
 from knowledge_mcp.vault_config import VaultConfig, load_vault_config
 
 
@@ -212,3 +221,251 @@ def test_settings_from_env_can_skip_vault_config_for_recovery(tmp_path, monkeypa
     recovered_unknown = Settings.from_env("codex", load_vault_config=False)
     assert recovered_unknown.config_path is None
     assert recovered_unknown.vault_config == VaultConfig.default()
+
+
+def test_host_helpers_and_url_normalization():
+    for host in ("127.0.0.1", " localhost ", "::1", "[::1]", "LOCALHOST"):
+        assert is_loopback_host(host) is True
+    assert is_loopback_host("0.0.0.0") is False
+    assert is_loopback_host("100.64.0.1") is False
+
+    for host in ("0.0.0.0", " :: ", "[::]"):
+        assert is_wildcard_host(host) is True
+    assert is_wildcard_host("127.0.0.1") is False
+
+    assert resolve_local_connect_host("0.0.0.0") == "127.0.0.1"
+    assert resolve_local_connect_host("::") == "127.0.0.1"
+    assert resolve_local_connect_host("[::]") == "127.0.0.1"
+    assert resolve_local_connect_host("") == "127.0.0.1"
+    assert resolve_local_connect_host(" 100.64.0.10 ") == "100.64.0.10"
+    assert resolve_local_connect_host("[::1]") == "[::1]"
+    assert resolve_local_connect_host("::1") == "[::1]"
+
+    assert normalize_daemon_base_url("  http://100.64.0.10:28765/mcp/  ") == "http://100.64.0.10:28765"
+    assert normalize_daemon_base_url("https://host.ts.net/sub/mcp") == "https://host.ts.net/sub"
+    assert normalize_daemon_base_url("HTTP://127.0.0.1:28765/") == "http://127.0.0.1:28765"
+    for bad in ("", "   ", "ftp://127.0.0.1:28765", "http:///mcp", "100.64.0.10:28765", "http://host:99999"):
+        with pytest.raises(ValueError):
+            normalize_daemon_base_url(bad)
+
+    assert parse_allowed_hosts(None) == ()
+    assert parse_allowed_hosts(" a.ts.net, b.ts.net ; a.ts.net \n c.ts.net , ") == (
+        "a.ts.net",
+        "b.ts.net",
+        "c.ts.net",
+    )
+
+
+def test_sub_role_does_not_require_vault_root_or_vault_config(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    # Even if .knowledge.yaml is broken or absent, sub mode uses VaultConfig.default() without reading it.
+    (project / ".knowledge.yaml").write_text("discovery: [unclosed\n", encoding="utf-8")
+
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "SUB")
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("KNOWLEDGE_REMOTE_DAEMON_URL", " https://main-pc.ts.net:28765/mcp/ ")
+    monkeypatch.setenv("KNOWLEDGE_API_TOKEN", "  secret-token  ")
+
+    settings = Settings.from_env("codex")
+    assert settings.node_role == "sub"
+    assert settings.is_remote_mode is True
+    assert settings.vault_root is None
+    assert settings.vault_config == VaultConfig.default()
+    assert settings.remote_daemon_url == "https://main-pc.ts.net:28765"
+    assert settings.effective_daemon_base_url == "https://main-pc.ts.net:28765"
+    assert settings.effective_mcp_url == "https://main-pc.ts.net:28765/mcp"
+    assert settings.api_token == "secret-token"
+
+
+def test_sub_role_requires_remote_daemon_url_and_main_requires_vault_root(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "sub")
+    with pytest.raises(ValueError, match="KNOWLEDGE_REMOTE_DAEMON_URL"):
+        Settings.from_env("codex")
+
+    with pytest.raises(ValueError, match="vault_root is required when node_role is 'main'"):
+        Settings(
+            vault_root=None,
+            runtime_dir=tmp_path / "runtime",
+            qdrant_url=Settings.DEFAULT_QDRANT_URL,
+            collection_name="col",
+            dense_model=Settings.DEFAULT_DENSE_MODEL,
+            client_name="codex",
+        )
+
+
+def test_bind_host_precedence_and_effective_allowed_hosts(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_HOST", "100.64.0.1")
+
+    fallback_settings = Settings.from_env("codex")
+    assert fallback_settings.daemon_bind_host == "100.64.0.1"
+    assert fallback_settings.daemon_port == DEFAULT_DAEMON_PORT
+    assert fallback_settings.effective_daemon_base_url == f"http://100.64.0.1:{DEFAULT_DAEMON_PORT}"
+    assert fallback_settings.effective_mcp_url == f"http://100.64.0.1:{DEFAULT_DAEMON_PORT}/mcp"
+    assert fallback_settings.effective_allowed_hosts == ["127.0.0.1", "localhost", "[::1]", "100.64.0.1"]
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_BIND_HOST", "0.0.0.0")
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_PORT", "29000")
+    monkeypatch.setenv("KNOWLEDGE_ALLOWED_HOSTS", "my-pc.ts.net;100.64.0.5,my-pc.ts.net")
+
+    wildcard_settings = Settings.from_env("codex")
+    assert wildcard_settings.daemon_bind_host == "0.0.0.0"
+    assert wildcard_settings.daemon_port == 29000
+    assert wildcard_settings.effective_daemon_base_url == f"http://{DEFAULT_DAEMON_HOST}:29000"
+    assert wildcard_settings.effective_allowed_hosts == [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "my-pc.ts.net",
+        "100.64.0.5",
+    ]
+
+    monkeypatch.setenv("KNOWLEDGE_ALLOWED_HOSTS", "my-pc.ts.net, *")
+    assert Settings.from_env("codex").effective_allowed_hosts == ["*"]
+
+
+def test_validation_rejects_invalid_network_retry_and_bool_flags(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+
+    base = Settings.from_env("codex")
+    assert base.query_log_enabled is False
+    assert base.error_trace_log_enabled is False
+    assert base.bind_retry_seconds == 60.0
+    assert base.bind_retry_interval == 2.0
+    assert base.env_file is None
+
+    for raw_true in ("true", "1", "YES", "On"):
+        monkeypatch.setenv("KNOWLEDGE_QUERY_LOG_ENABLED", raw_true)
+        assert Settings.from_env("codex").query_log_enabled is True
+    for raw_false in ("false", "0", "no", "OFF"):
+        monkeypatch.setenv("KNOWLEDGE_ERROR_TRACE_LOG_ENABLED", raw_false)
+        assert Settings.from_env("codex").error_trace_log_enabled is False
+
+    monkeypatch.setenv("KNOWLEDGE_QUERY_LOG_ENABLED", "maybe")
+    with pytest.raises(ValueError, match="KNOWLEDGE_QUERY_LOG_ENABLED"):
+        Settings.from_env("codex")
+    monkeypatch.delenv("KNOWLEDGE_QUERY_LOG_ENABLED")
+
+    monkeypatch.setenv("KNOWLEDGE_ERROR_TRACE_LOG_ENABLED", "2")
+    with pytest.raises(ValueError, match="KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"):
+        Settings.from_env("codex")
+    monkeypatch.delenv("KNOWLEDGE_ERROR_TRACE_LOG_ENABLED")
+
+    for bad_port in ("0", "65536", "not-a-port"):
+        monkeypatch.setenv("KNOWLEDGE_DAEMON_PORT", bad_port)
+        with pytest.raises(ValueError):
+            Settings.from_env("codex")
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_PORT")
+    with pytest.raises(ValueError, match="daemon_port"):
+        replace(base, daemon_port=True)  # type: ignore[arg-type]
+
+    for bad_retry in ("-1", "nan", "inf", "abc"):
+        monkeypatch.setenv("KNOWLEDGE_BIND_RETRY_SECONDS", bad_retry)
+        with pytest.raises(ValueError):
+            Settings.from_env("codex")
+    monkeypatch.delenv("KNOWLEDGE_BIND_RETRY_SECONDS")
+    with pytest.raises(ValueError, match="bind_retry_seconds"):
+        replace(base, bind_retry_seconds=False)  # type: ignore[arg-type]
+
+    for bad_interval in ("0", "-0.5", "nan", "inf", "xyz"):
+        monkeypatch.setenv("KNOWLEDGE_BIND_RETRY_INTERVAL", bad_interval)
+        with pytest.raises(ValueError):
+            Settings.from_env("codex")
+    monkeypatch.delenv("KNOWLEDGE_BIND_RETRY_INTERVAL")
+    with pytest.raises(ValueError, match="bind_retry_interval"):
+        replace(base, bind_retry_interval=True)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "worker")
+    with pytest.raises(ValueError, match="node_role"):
+        Settings.from_env("codex")
+
+
+@pytest.mark.env_loading
+def test_explicit_env_file_overrides_existing_env_and_fails_when_missing(tmp_path, monkeypatch):
+    import os
+    from knowledge_mcp.config import _load_env_file
+
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    default_env = tmp_path / ".env"
+    default_env.write_text(
+        f"KNOWLEDGE_VAULT_ROOT={vault}\n"
+        f"KNOWLEDGE_PROJECT_ROOT={project}\n"
+        "KNOWLEDGE_NODE_ROLE=main\n"
+        "KNOWLEDGE_DAEMON_PORT=28765\n",
+        encoding="utf-8",
+    )
+    sub_env = tmp_path / ".env.sub"
+    sub_env.write_text(
+        "KNOWLEDGE_NODE_ROLE=sub\n"
+        "KNOWLEDGE_REMOTE_DAEMON_URL=http://100.64.0.20:29999/mcp\n"
+        "KNOWLEDGE_API_TOKEN=profile-token\n"
+        "KNOWLEDGE_QUERY_LOG_ENABLED=yes\n",
+        encoding="utf-8",
+    )
+    project_profile = project / "profiles" / "sub.env"
+    project_profile.parent.mkdir(parents=True)
+    project_profile.write_text("KNOWLEDGE_PROFILE_MARKER=from-project\n", encoding="utf-8")
+
+    tracked_keys = (
+        "KNOWLEDGE_VAULT_ROOT",
+        "KNOWLEDGE_PROJECT_ROOT",
+        "KNOWLEDGE_NODE_ROLE",
+        "KNOWLEDGE_DAEMON_PORT",
+        "KNOWLEDGE_REMOTE_DAEMON_URL",
+        "KNOWLEDGE_API_TOKEN",
+        "KNOWLEDGE_QUERY_LOG_ENABLED",
+        "KNOWLEDGE_ENV_FILE",
+        "KNOWLEDGE_PROFILE_MARKER",
+    )
+    for key in tracked_keys:
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.chdir(tmp_path)
+    try:
+        # First load default .env
+        main_settings = Settings.from_env("codex")
+        assert main_settings.node_role == "main"
+        assert main_settings.env_file == default_env.resolve()
+
+        # Explicit env_file must override variables already populated from .env
+        sub_settings = Settings.from_env("codex", env_file=Path(".env.sub"))
+        assert sub_settings.node_role == "sub"
+        assert sub_settings.remote_daemon_url == "http://100.64.0.20:29999"
+        assert sub_settings.api_token == "profile-token"
+        assert sub_settings.query_log_enabled is True
+        assert sub_settings.env_file == sub_env.resolve()
+
+        # Relative env_file falls back to project_dir when absent from cwd
+        loaded_from_project = _load_env_file(project, env_file="profiles/sub.env", override=True)
+        assert loaded_from_project == project_profile.resolve()
+        assert os.environ.get("KNOWLEDGE_PROFILE_MARKER") == "from-project"
+
+        # Missing explicit env_file fails fast
+        with pytest.raises(ValueError, match="Explicit env file not found"):
+            Settings.from_env("codex", env_file=tmp_path / "missing.env")
+
+        # KNOWLEDGE_ENV_FILE missing fails fast
+        monkeypatch.setenv("KNOWLEDGE_ENV_FILE", "does-not-exist.env")
+        with pytest.raises(ValueError, match="Explicit env file not found"):
+            Settings.from_env("codex")
+    finally:
+        for key in tracked_keys:
+            os.environ.pop(key, None)
+
