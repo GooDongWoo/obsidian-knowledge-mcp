@@ -23,7 +23,13 @@ from fastmcp.tools import ToolResult
 from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR
 
-from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL
+from .config import (
+    DEFAULT_DAEMON_HOST,
+    DEFAULT_DAEMON_PORT,
+    DEFAULT_DAEMON_URL,
+    normalize_daemon_base_url,
+    resolve_local_connect_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +37,44 @@ DEFAULT_RESTART_MESSAGE = (
     "[Knowledge MCP] 데몬 서버가 꺼져 있어 즉시 재기동을 시작했습니다. "
     "잠시 후(10~20초 뒤) 다시 시도해 주세요."
 )
+REMOTE_OFFLINE_MESSAGE = (
+    "[Knowledge MCP] 원격 메인 PC 데몬에 연결할 수 없습니다. "
+    "메인 PC 전원/데몬 상태 및 네트워크(Tailscale/LAN)를 확인해 주세요."
+)
+AUTH_FAILED_MESSAGE = (
+    "[Knowledge MCP] 메인 PC 데몬 인증에 실패했습니다 (401). "
+    "'knowledge-mcp login'을 실행하거나 KNOWLEDGE_API_TOKEN을 확인해 주세요."
+)
+
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_STDLIB_URLOPEN = urllib.request.urlopen
 
 # Backend clients run in child tasks. A mutable request-local signal lets their
 # transport report failures even when FastMCP's metadata middleware catches them.
 _backend_failures: ContextVar[list[BaseException] | None] = ContextVar(
     "knowledge_proxy_backend_failures", default=None,
 )
+_backend_auth_errors: ContextVar[list[BaseException] | None] = ContextVar(
+    "knowledge_proxy_backend_auth_errors", default=None,
+)
+
+
+def _is_auth_error(error: BaseException, _seen: set[int] | None = None) -> bool:
+    if _seen is None:
+        _seen = set()
+    obj_id = id(error)
+    if obj_id in _seen:
+        return False
+    _seen.add(obj_id)
+    if isinstance(error, httpx2.HTTPStatusError) and error.response is not None and error.response.status_code == 401:
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        return any(_is_auth_error(child, _seen) for child in error.exceptions)
+    if error.__cause__ is not None and _is_auth_error(error.__cause__, _seen):
+        return True
+    if error.__context__ is not None and _is_auth_error(error.__context__, _seen):
+        return True
+    return False
 
 
 def _transport_failed(error: BaseException) -> bool:
@@ -59,18 +97,51 @@ class _ObservedHttpTransport(StreamableHttpTransport):
             async with super().connect_session(**kwargs) as session:
                 yield session
         except Exception as error:
-            failures = _backend_failures.get()
-            if failures is not None and _transport_failed(error):
-                failures.append(error)
+            if _is_auth_error(error):
+                auth_errors = _backend_auth_errors.get()
+                if auth_errors is not None:
+                    auth_errors.append(error)
+            else:
+                failures = _backend_failures.get()
+                if failures is not None and _transport_failed(error):
+                    failures.append(error)
             raise
 
 
-def is_daemon_running(port: int = DEFAULT_DAEMON_PORT, host: str = DEFAULT_DAEMON_HOST) -> bool:
+def is_daemon_running(
+    port: int = DEFAULT_DAEMON_PORT,
+    host: str = DEFAULT_DAEMON_HOST,
+    *,
+    base_url: str | None = None,
+    timeout: float | None = None,
+) -> bool:
     """Check readiness without protocol sessions, ping, or event streams."""
     try:
-        with socket.create_connection((host, port), timeout=0.05):
-            pass
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=0.2) as response:
+        if base_url:
+            resolved_base = normalize_daemon_base_url(base_url)
+            parsed = urllib.parse.urlsplit(resolved_base)
+            scheme = parsed.scheme.lower()
+            connect_host = parsed.hostname
+            if not connect_host:
+                return False
+            connect_port = parsed.port or (443 if scheme == "https" else 80)
+            health_url = f"{resolved_base}/health"
+        else:
+            connect_host = resolve_local_connect_host(host)
+            connect_port = port
+            scheme = "http"
+            health_url = f"http://{connect_host}:{connect_port}/health"
+
+        tcp_timeout = 0.05 if timeout is None else timeout
+        http_timeout = 0.2 if timeout is None else timeout
+        use_custom_urlopen = urllib.request.urlopen is not _STDLIB_URLOPEN
+        opener = urllib.request.urlopen if use_custom_urlopen else _LOCAL_OPENER.open
+
+        if scheme == "http" and not use_custom_urlopen:
+            tcp_host = connect_host[1:-1] if connect_host.startswith("[") and connect_host.endswith("]") else connect_host
+            with socket.create_connection((tcp_host, connect_port), timeout=tcp_timeout):
+                pass
+        with opener(health_url, timeout=http_timeout) as response:
             return response.status == 200
     except Exception:
         return False
@@ -86,16 +157,46 @@ def start_daemon_process(settings: Any = None, port: int = DEFAULT_DAEMON_PORT,
 class _DaemonGuard(Middleware):
     """Keep restart and timeout policy outside SDK protocol dispatch."""
 
-    def __init__(self, host: str, port: int, settings: Any, timeout: float):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        settings: Any,
+        timeout: float,
+        *,
+        base_url: str | None = None,
+        remote_mode: bool = False,
+    ):
         self.host, self.port, self.settings, self.timeout = host, port, settings, timeout
+        self.base_url = normalize_daemon_base_url(base_url) if base_url else None
+        self.remote_mode = bool(remote_mode)
         self.restart_task: asyncio.Task | None = None
 
     async def alive(self) -> bool:
+        if self.remote_mode:
+            return await anyio.to_thread.run_sync(
+                lambda: is_daemon_running(
+                    port=self.port,
+                    host=self.host,
+                    base_url=self.base_url,
+                    timeout=1.5,
+                )
+            )
+        if self.base_url is not None:
+            return await anyio.to_thread.run_sync(
+                lambda: is_daemon_running(
+                    port=self.port,
+                    host=self.host,
+                    base_url=self.base_url,
+                )
+            )
         return await anyio.to_thread.run_sync(
             lambda: is_daemon_running(port=self.port, host=self.host)
         )
 
     def restart(self) -> None:
+        if self.remote_mode:
+            return
         if self.restart_task is not None and not self.restart_task.done():
             return
 
@@ -115,15 +216,24 @@ class _DaemonGuard(Middleware):
             await asyncio.gather(self.restart_task, return_exceptions=True)
 
     async def on_request(self, context, call_next):
-        token = _backend_failures.set([])
+        failures_token = _backend_failures.set([])
+        auth_token = _backend_auth_errors.set([])
         try:
             return await call_next(context)
         finally:
-            _backend_failures.reset(token)
+            _backend_auth_errors.reset(auth_token)
+            _backend_failures.reset(failures_token)
+
+    def _offline_message(self) -> str:
+        return REMOTE_OFFLINE_MESSAGE if self.remote_mode else DEFAULT_RESTART_MESSAGE
 
     def unavailable(self) -> MCPError:
-        self.restart()
-        return MCPError(code=INTERNAL_ERROR, message=DEFAULT_RESTART_MESSAGE)
+        if not self.remote_mode:
+            self.restart()
+        return MCPError(code=INTERNAL_ERROR, message=self._offline_message())
+
+    def auth_failed(self) -> MCPError:
+        return MCPError(code=INTERNAL_ERROR, message=AUTH_FAILED_MESSAGE)
 
     async def on_list_tools(self, context, call_next):
         if not await self.alive():
@@ -131,9 +241,13 @@ class _DaemonGuard(Middleware):
         try:
             result = await call_next(context)
         except Exception as error:
+            if _backend_auth_errors.get() or _is_auth_error(error):
+                raise self.auth_failed() from error
             if _backend_failures.get() or _transport_failed(error) or not await self.alive():
                 raise self.unavailable() from error
             raise
+        if _backend_auth_errors.get():
+            raise self.auth_failed()
         if _backend_failures.get():
             raise self.unavailable()
         return result
@@ -142,25 +256,31 @@ class _DaemonGuard(Middleware):
         result = await self.on_list_tools(context, call_next)
         # Metadata forwarding intentionally catches unreachable upstreams. The
         # transport signal also covers an HTTP error from a still-live listener.
+        if _backend_auth_errors.get():
+            raise self.auth_failed()
         if not await self.alive():
             raise self.unavailable()
         return result
 
     async def on_call_tool(self, context, call_next):
         if not await self.alive():
-            self.restart()
-            return ToolResult(content=DEFAULT_RESTART_MESSAGE, is_error=True)
+            if not self.remote_mode:
+                self.restart()
+            return ToolResult(content=self._offline_message(), is_error=True)
         try:
             with anyio.fail_after(self.timeout):
                 result = await call_next(context)
             # FastMCP may turn an upstream exception into a tool error result
-            # before middleware regains control; retain the same outage message.
+            # before middleware regains control; retain the same outage/auth message.
+            if _backend_auth_errors.get():
+                return ToolResult(content=AUTH_FAILED_MESSAGE, is_error=True)
             if _backend_failures.get():
-                self.restart()
-                return ToolResult(content=DEFAULT_RESTART_MESSAGE, is_error=True)
+                if not self.remote_mode:
+                    self.restart()
+                return ToolResult(content=self._offline_message(), is_error=True)
             return result
         except TimeoutError:
-            if not await self.alive():
+            if not self.remote_mode and not await self.alive():
                 self.restart()
             return ToolResult(
                 content=f"[Knowledge MCP] 요청 처리 시간 초과 ({self.timeout}초). "
@@ -168,15 +288,25 @@ class _DaemonGuard(Middleware):
                 is_error=True,
             )
         except Exception as error:
+            if _backend_auth_errors.get() or _is_auth_error(error):
+                return ToolResult(content=AUTH_FAILED_MESSAGE, is_error=True)
             if _backend_failures.get() or _transport_failed(error) or not await self.alive():
-                self.restart()
-                return ToolResult(content=DEFAULT_RESTART_MESSAGE, is_error=True)
+                if not self.remote_mode:
+                    self.restart()
+                return ToolResult(content=self._offline_message(), is_error=True)
             raise
 
 
-def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
-                       settings: Any = None, timeout: float | None = None):
+def create_stdio_proxy(
+    daemon_url: str = DEFAULT_DAEMON_URL,
+    settings: Any = None,
+    timeout: float | None = None,
+    *,
+    token: str | None = None,
+    remote_mode: bool = False,
+):
     parsed = urllib.parse.urlparse(daemon_url)
+    base_url = normalize_daemon_base_url(daemon_url)
     if timeout is None:
         try:
             timeout = float(os.environ.get("KNOWLEDGE_PROXY_TIMEOUT", "15.0"))
@@ -187,7 +317,16 @@ def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
     elif not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Proxy timeout must be finite and positive")
 
-    guard = _DaemonGuard(parsed.hostname or DEFAULT_DAEMON_HOST, parsed.port or DEFAULT_DAEMON_PORT, settings, timeout)
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else (80 if remote_mode else DEFAULT_DAEMON_PORT)
+    guard = _DaemonGuard(
+        parsed.hostname or DEFAULT_DAEMON_HOST,
+        parsed.port or default_port,
+        settings,
+        timeout,
+        base_url=base_url,
+        remote_mode=remote_mode,
+    )
 
     @asynccontextmanager
     async def lifespan(server):
@@ -202,8 +341,18 @@ def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
     # Reuse only the certificate context: rebuilding the Windows trust store
     # for every local HTTP call otherwise adds hundreds of milliseconds.
     verify = ssl.create_default_context()
+    clean_token = token.strip() if isinstance(token, str) else ""
 
     async def observe_response(response):
+        if response.status_code == 401:
+            auth_errors = _backend_auth_errors.get()
+            if auth_errors is not None:
+                auth_errors.append(httpx2.HTTPStatusError(
+                    "Backend MCP authentication failed (401)",
+                    request=response.request,
+                    response=response,
+                ))
+            return
         failures = _backend_failures.get()
         if failures is not None and response.is_error:
             # Modern MCP returns argument/protocol errors as HTTP 4xx. A valid
@@ -223,8 +372,16 @@ def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
 
     def http_client_factory(**kwargs):
         kwargs.setdefault("timeout", httpx2.Timeout(30.0, read=300.0))
-        return httpx2.AsyncClient(**kwargs, verify=verify,
-                                 event_hooks={"response": [observe_response]})
+        kwargs.setdefault("trust_env", False)
+        headers = dict(kwargs.pop("headers", None) or {})
+        if clean_token:
+            headers["Authorization"] = f"Bearer {clean_token}"
+        return httpx2.AsyncClient(
+            **kwargs,
+            headers=headers,
+            verify=verify,
+            event_hooks={"response": [observe_response]},
+        )
 
     target = _ObservedHttpTransport(daemon_url, httpx_client_factory=http_client_factory)
     # A transport target (not a configured Client) retains SDK era mirroring.
@@ -235,8 +392,20 @@ def create_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
     )
 
 
-async def run_stdio_proxy(daemon_url: str = DEFAULT_DAEMON_URL,
-                          settings: Any = None, timeout: float | None = None) -> None:
-    await create_stdio_proxy(daemon_url, settings, timeout).run_async(
+async def run_stdio_proxy(
+    daemon_url: str = DEFAULT_DAEMON_URL,
+    settings: Any = None,
+    timeout: float | None = None,
+    *,
+    token: str | None = None,
+    remote_mode: bool = False,
+) -> None:
+    await create_stdio_proxy(
+        daemon_url,
+        settings,
+        timeout,
+        token=token,
+        remote_mode=remote_mode,
+    ).run_async(
         transport="stdio", show_banner=False,
     )
