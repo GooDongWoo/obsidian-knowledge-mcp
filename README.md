@@ -265,6 +265,7 @@ Both humans and AI agents (including environments where MCP registration is unav
   - `2`: daemon not running (`status` or `--no-auto-start`)
   - `3`: daemon not ready (`--no-wait` while `starting`/`indexing`, or `503 daemon_unavailable`)
   - `4`: readiness wait timeout (`--wait-timeout`) or HTTP request timeout (`--timeout`)
+  - `5`: authentication failed (`401 Unauthorized`; run `knowledge-mcp login` or check `KNOWLEDGE_API_TOKEN`)
 
 ### 4.5 Remote Daemon Sharing (`main` / `sub`), Auth & Dashboard
 Share one Main PC's Vault, Qdrant index, and GPU models across multiple Sub PCs over a Tailscale virtual NIC (Home) or an isolated company LAN (Company) using the exact same binary (zero Tailscale code dependency):

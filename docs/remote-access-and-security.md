@@ -153,7 +153,7 @@ New-NetFirewallRule `
 ### 5.1 Fail-Closed 인증 정책
 
 - 데몬이 `127.0.0.1`/`localhost`/`::1`이 아닌 주소에 바인드할 때는 **비밀번호(`auth set-password`) 또는 `KNOWLEDGE_API_TOKEN`이 설정되어 있지 않으면 기동 자체를 거부**합니다.
-- `/health`, `/dashboard`(HTML 로그인 UI), `/api/auth/login`, `/api/auth/logout`을 제외한 모든 경로(`/mcp`, `/api/find`, `/api/status`, `/api/sync`, `/api/admin/*`)는 유효한 **Bearer 토큰**(`kmcp_...`) 또는 **서명된 세션 쿠키**를 요구하며, 미인증 요청에는 HTTP `401 Unauthorized`(`www-authenticate: Bearer`)를 반환합니다.
+- `/health`, `/dashboard`(HTML 로그인 UI), `/api/auth/login`, `/api/auth/logout`을 제외한 모든 경로는 인증이 필요하며(`/mcp`는 유효한 **Bearer 토큰**, `/api/*`는 **Bearer 토큰** 또는 **서명된 세션 쿠키** 허용), 미인증 요청에는 HTTP `401 Unauthorized`(`www-authenticate: Bearer`)를 반환합니다.
 - `/api/auth/login`에는 IP 기반 레이트 리미터(연속 실패 시 `429 rate_limited` + `Retry-After`)가 적용됩니다.
 
 ### 5.2 Main PC 초기 설정 및 토큰 관리
@@ -175,7 +175,7 @@ New-NetFirewallRule `
 `KNOWLEDGE_NODE_ROLE=sub` 환경에서는 로컬 Vault, Qdrant, GPU, 임베딩 모델이 전혀 필요하지 않습니다. `daemon`, `index`, `rebuild`, `backfill-embedding-text`, `auth` 같은 Main 전용 명령은 `sub` 모드에서 차단됩니다.
 
 ```powershell
-# 1) Sub PC에서 최초 1회 로그인 (디바이스별 고유 Bearer 토큰 발급 후 .knowledge/auth-client.json 저장)
+# 1) Sub PC에서 최초 1회 로그인 (디바이스별 고유 Bearer 토큰 발급 후 .knowledge/client-auth.json 저장)
 .\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub login --label home-laptop
 # 또는 URL을 직접 지정:
 # .\.venv\Scripts\knowledge-mcp.exe login http://100.64.0.10:28765 --label home-laptop
