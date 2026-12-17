@@ -266,6 +266,13 @@ Both humans and AI agents (including environments where MCP registration is unav
   - `3`: daemon not ready (`--no-wait` while `starting`/`indexing`, or `503 daemon_unavailable`)
   - `4`: readiness wait timeout (`--wait-timeout`) or HTTP request timeout (`--timeout`)
 
+### 4.5 Remote Daemon Sharing (`main` / `sub`), Auth & Dashboard
+Share one Main PC's Vault, Qdrant index, and GPU models across multiple Sub PCs over a Tailscale virtual NIC (Home) or an isolated company LAN (Company) using the exact same binary (zero Tailscale code dependency):
+- **Environment Profiles (`--env-file` / `KNOWLEDGE_ENV_FILE`)**: Copy `.env.home.example`, `.env.company.example`, or `.env.sub.example` to `.env.home` / `.env.company` / `.env.sub` (git-ignored). Sub nodes (`KNOWLEDGE_NODE_ROLE=sub`) require no local Vault, Qdrant, or GPU and forward `find`/`status`/`sync`/`serve` directly to `KNOWLEDGE_REMOTE_DAEMON_URL`.
+- **Fail-Closed Authentication**: Non-loopback bindings require authentication configured first (`knowledge-mcp auth set-password` or `KNOWLEDGE_API_TOKEN`). Sub PCs authenticate once via `knowledge-mcp login http://<main-ip>:28765 --label <device>` to store a revocable per-device Bearer token.
+- **Built-in Web Dashboard & Opt-In Logging**: Visit `http://<main-ip>:28765/dashboard` for session-authenticated status, device token revocation, manual sync, and persistent opt-in toggles for redacted query/error-trace logs (`.knowledge/query.jsonl`, `.knowledge/error-trace.log`; default `false`).
+- See the **[Remote Access, Firewall & Security Guide](docs/remote-access-and-security.md)** for Windows Firewall rules, boot-time NIC bind retry, and the cross-PC smoke test checklist.
+
 ---
 
 ### Backfill reranker input in an existing collection
@@ -368,6 +375,7 @@ The first initialization of an older database makes a consistent, one-time backu
 For in-depth guides, operational scripts, and diagnostics:
 
 - 📖 **[Korean User Guide (한국어 운영 가이드)](docs/user-guide-ko.md)**: Detailed PowerShell commands, manual rebuilds, step-by-step operations, and local setup scripts.
+- 🔐 **[Remote Access, Firewall & Security Guide](docs/remote-access-and-security.md)**: Multi-PC `main`/`sub` architecture (Home Tailscale vs Company LAN), `.env.*.example` profiles, Windows Firewall rules, Bearer auth, `/dashboard`, and opt-in logging.
 - 🔍 **[Qdrant Status & Diagnostics Guide](docs/qdrant-status-and-diagnostics.md)**: Explains status keywords (`completed`, `partial`, `parse_failed`), Qdrant REST APIs, SQLite schema, and unindexed file tracking scripts.
 - 🏷️ **[Metadata & Configuration Guide](docs/metadata-and-configuration.md)**: Formatting YAML frontmatter, sidecar files, `.knowledgeignore`, `.knowledge.yaml` (6-section Vault configuration, Fail-Fast validation, `KNOWLEDGE_CONFIG_PATH`), and privacy levels (`public`/`private`).
 - ⚡ **[Daemon Architecture & Resource Limits Session Log](docs/2026-09-20-daemon-architecture-and-resource-limits.md)**: Deep-dive root-cause analysis on RAM freezing and the 5-layer guardrail implementation.

@@ -269,6 +269,15 @@ C:\Path\To\obsidian-knowledge-mcp\.venv\Scripts\knowledge-mcp.exe status --text
 2. **무환경변수 질의**: 데몬이 이미 `127.0.0.1:28765`에서 실행 중이면 `find`, `status`, `sync`는 시작 시 `Settings.from_env()`를 호출하지 않으므로 **새 PowerShell/CMD 창이나 에이전트 셸에 `KNOWLEDGE_VAULT_ROOT`가 없어도 즉시 동작**합니다. (`KNOWLEDGE_VAULT_ROOT`는 꺼진 데몬을 자동 기동할 때만 필요합니다.)
 3. **보안 및 프라이버시**: `/api/*` 라우트도 `/mcp`와 동일하게 `HostOriginGuardMiddleware`(허용되지 않은 `Host` → `421`, 외부 `Origin` → `403`)로 보호되며, 모든 HTTP 오류는 `{"code", "error"}` 형식으로만 반환되고 쿼리 원문·경로·본문·예외 원문은 응답과 `state.sqlite3`, `daemon.log`에 남지 않습니다.
 
+### 3.5 원격 데몬 공유 (`main` / `sub`), 인증 및 웹 대시보드 (`/dashboard`)
+
+단일 바이너리와 `.env.*` 프로파일(`.env.home.example`, `.env.company.example`, `.env.sub.example`)만으로 집(Tailscale 가상 NIC)과 사내 폐쇄망(LAN)에서 여러 Sub PC가 Main PC의 데몬을 공유할 수 있습니다(코드에 Tailscale 의존성 없음).
+
+- **역할 분리 (`KNOWLEDGE_NODE_ROLE=main|sub`)**: `sub` 노드는 로컬 Vault·Qdrant·GPU 없이 `--env-file .env.sub`로 `KNOWLEDGE_REMOTE_DAEMON_URL`에 `find`/`status`/`sync`/`serve`를 즉시 전달합니다.
+- **Bearer 토큰 인증 (Fail-Closed)**: 비루프백 바인드 시 Main PC에서 `knowledge-mcp auth set-password`로 비밀번호를 먼저 설정해야 기동되며, Sub PC는 `knowledge-mcp login http://<main-ip>:28765 --label <기기명>` 1회 로그인으로 디바이스별 토큰을 발급받습니다.
+- **내장 웹 대시보드 & Opt-In 로깅**: `http://<main-ip>:28765/dashboard`에서 세션 로그인 후 디바이스 토큰 조회·개별 폐기, 수동 동기화, 그리고 비밀 자동 마스킹이 적용된 Opt-In 질의/오류 추적 로그(`.knowledge/query.jsonl`, `.knowledge/error-trace.log`, 기본 `false`) 토글 및 실시간 조회를 사용할 수 있습니다.
+- 방화벽 규칙, 부팅 시 NIC 바인드 재시도, `--on-logon` 프로파일 유지 등 상세 절차는 **[원격 데몬 공유 · 인증 · 방화벽 및 보안 운영 가이드](remote-access-and-security.md)**를 참고하세요.
+
 ---
 
 ## 4. MCP 클라이언트 등록 가이드
@@ -401,6 +410,7 @@ $env:KNOWLEDGE_QDRANT_NATIVE_STORAGE = "C:/Users/YourName/qdrant-native"
 
 `daemon.log`는 실행 중에도 기본 1 MiB에서 회전하며 `daemon.log.1`~`.3` 세 파일을 보관합니다. `KNOWLEDGE_DAEMON_LOG_MAX_BYTES`, `KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT`로 상한을 조절합니다. 파일에는 시각, 심각도, 안정적인 이벤트 코드만 저장하며 라이브러리 메시지, stdout/stderr 원문, traceback은 버립니다. 포그라운드 실행에서는 콘솔 진단을 확인할 수 있습니다. 로그 초기화 전 실패는 종료 코드만 확인 가능할 수 있습니다. 기존 로그에는 과거 원문이 남아 있을 수 있으므로 필요 시 데몬을 중지한 뒤 직접 정리하세요.
 
+- [원격 데몬 공유 · 인증 · 방화벽 및 보안 운영 가이드 (remote-access-and-security.md)](remote-access-and-security.md): 집(Tailscale) 및 사내(폐쇄망 LAN) 다중 PC 공유, `.env.*.example` 프로파일, Windows 방화벽 설정, Bearer 인증, `/dashboard` 및 Opt-In 로깅 안내.
 - [Qdrant 상태 키워드 및 진단 가이드 (qdrant-status-and-diagnostics.md)](qdrant-status-and-diagnostics.md): Qdrant REST API, SQLite 상태 테이블 분석, 미색인 파일 추적 및 에러 코드 상세.
 - [문서 메타데이터 및 설정 가이드 (metadata-and-configuration.md)](metadata-and-configuration.md): Frontmatter 문법, sidecar yaml, ignore 설정, `.knowledge.yaml` 6개 섹션 통합 설정, security 레벨.
 - [데몬 아키텍처 및 리소스 상한 설계 문서 (2026-09-20-daemon-architecture-and-resource-limits.md)](2026-09-20-daemon-architecture-and-resource-limits.md): 메모리 프리징 해결 과정과 5중 리소스 가드레일 분석.

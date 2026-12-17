@@ -8,6 +8,7 @@
 .env
 .env.*
 !.env.example
+!.env.*.example
 *.local
 .knowledgeignore.local
 .knowledge.yaml
