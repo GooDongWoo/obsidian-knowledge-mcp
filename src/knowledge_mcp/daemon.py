@@ -473,7 +473,10 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
                 allowed.append(clean_host)
             run_kwargs["host_origin_protection"] = True
             run_kwargs["allowed_hosts"] = allowed
-        run_kwargs["middleware"] = build_daemon_middleware(application)
+        run_kwargs["middleware"] = build_daemon_middleware(
+            application,
+            require_auth=not is_loopback_host(host),
+        )
 
         previous_sigterm = None
         in_main_thread = threading.current_thread() is threading.main_thread()
@@ -493,9 +496,10 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
 class _AuthMiddleware:
     """Pure ASGI authentication middleware supporting Bearer tokens and /api/* session cookies."""
 
-    def __init__(self, app: Any, *, auth_store: AuthStore) -> None:
+    def __init__(self, app: Any, *, auth_store: AuthStore | None, require_auth: bool = False) -> None:
         self.app = app
         self.auth_store = auth_store
+        self.require_auth = bool(require_auth)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -511,14 +515,19 @@ class _AuthMiddleware:
                 current_auth_identity.reset(token)
             return
 
-        if self.auth_store is None or not await run_blocking(self.auth_store.is_configured):
+        if not self.require_auth and (
+            self.auth_store is None or not await run_blocking(self.auth_store.is_configured)
+        ):
             identity: AuthIdentity | None = AuthIdentity(
                 token_id="local",
                 label="local",
                 method="none",
             )
         else:
-            identity = await self._authenticate_request(scope, path)
+            if self.auth_store is None:
+                identity = None
+            else:
+                identity = await self._authenticate_request(scope, path)
             if identity is None:
                 await send({
                     "type": "http.response.start",
@@ -570,14 +579,21 @@ class _AuthMiddleware:
         return None
 
 
-def build_daemon_middleware(application: Any) -> list[Any]:
+def build_daemon_middleware(application: Any, *, require_auth: bool | None = None) -> list[Any]:
     """Build Starlette ASGI middleware stack for the daemon without top-level Starlette import."""
     from starlette.middleware import Middleware
 
+    if require_auth is None:
+        settings = getattr(application, "settings", None)
+        bind_host = getattr(settings, "daemon_bind_host", None)
+        require_auth = bool(bind_host) and not is_loopback_host(bind_host)
+
     middlewares: list[Any] = []
     auth_store = getattr(application, "auth_store", None)
-    if auth_store is not None:
-        middlewares.append(Middleware(_AuthMiddleware, auth_store=auth_store))
+    if auth_store is not None or require_auth:
+        middlewares.append(
+            Middleware(_AuthMiddleware, auth_store=auth_store, require_auth=bool(require_auth))
+        )
     runtime = getattr(application, "daemon_runtime", None)
     if isinstance(runtime, _DaemonRuntime):
         middlewares.append(Middleware(_IdleActivityMiddleware, runtime=runtime))
@@ -793,20 +809,22 @@ class _DaemonRuntime:
             # Shield only cleanup, never across yield/another task's cancel scope.
             import anyio
             with anyio.CancelScope(shield=True):
-                await asyncio.gather(*tasks, return_exceptions=True)
-                store = self.application.store
-                stores = getattr(store, "stores", {"default": store})
-                for selected in stores.values():
-                    client = getattr(selected, "client", None)
-                    if client is not None:
-                        await client.close()
-                for attr in ("query_logger", "error_logger"):
-                    optin_logger = getattr(self.application, attr, None)
-                    if optin_logger is not None:
-                        try:
-                            optin_logger.close()
-                        except Exception:
-                            pass
+                try:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    store = self.application.store
+                    stores = getattr(store, "stores", {"default": store})
+                    for selected in stores.values():
+                        client = getattr(selected, "client", None)
+                        if client is not None:
+                            await client.close()
+                finally:
+                    for attr in ("query_logger", "error_logger"):
+                        optin_logger = getattr(self.application, attr, None)
+                        if optin_logger is not None:
+                            try:
+                                optin_logger.close()
+                            except Exception:
+                                pass
 
 
 def create_daemon_application(

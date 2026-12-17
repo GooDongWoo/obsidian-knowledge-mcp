@@ -116,6 +116,10 @@ class KnowledgeApplication:
                         client_label=client_label,
                         path=transport,
                     )
+                    try:
+                        setattr(exc, "_kmcp_error_logged", True)
+                    except (AttributeError, TypeError):
+                        pass
                 except Exception:
                     pass
             if self.query_logger is not None:

@@ -669,6 +669,7 @@ def test_run_daemon_injects_idle_middleware_and_restores_sigterm_handler(setting
     assert isinstance(middleware[0], Middleware)
     assert middleware[0].cls is daemon._AuthMiddleware
     assert middleware[0].kwargs["auth_store"] is application.auth_store
+    assert middleware[0].kwargs["require_auth"] is False
     assert isinstance(middleware[1], Middleware)
     assert middleware[1].cls is daemon._IdleActivityMiddleware
     assert middleware[1].kwargs["runtime"] is application.daemon_runtime
@@ -1075,6 +1076,7 @@ def test_run_daemon_wires_allowed_hosts_wildcard_and_middleware(tmp_path, monkey
     mw = captured["middleware"]
     assert len(mw) == 2
     assert isinstance(mw[0], Middleware) and mw[0].cls is daemon._AuthMiddleware
+    assert mw[0].kwargs["require_auth"] is True
     assert isinstance(mw[1], Middleware) and mw[1].cls is daemon._IdleActivityMiddleware
 
     # 3. Wildcard allowed_hosts=["*"] disables host_origin_protection and omits allowed_hosts
@@ -1093,6 +1095,7 @@ def test_run_daemon_wires_allowed_hosts_wildcard_and_middleware(tmp_path, monkey
     assert captured2["host_origin_protection"] is False
     assert "allowed_hosts" not in captured2
     assert len(captured2["middleware"]) == 2
+    assert captured2["middleware"][0].kwargs["require_auth"] is True
 
 
 def test_start_daemon_process_propagates_remote_and_logging_env_vars(tmp_path, monkeypatch):
@@ -1219,3 +1222,130 @@ async def test_daemon_runtime_logs_bootstrap_and_sync_exceptions_when_optin_enab
     assert "operation=sync" in sync_trace
     assert "sync-boom-[REDACTED]" in sync_trace
     assert "kmcp_tok2" not in sync_trace
+
+
+@pytest.mark.anyio
+async def test_auth_middleware_require_auth_stays_fail_closed_after_revoking_last_token(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import anyio
+    import httpx2
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.state import OperationLog
+    from mcp_test_helpers import serve_http
+    from test_server import FakeStore
+
+    settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project"),
+        daemon_bind_host="100.64.0.10",
+    )
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda s: (FakeStore(), OperationLog(s.runtime_dir), {s.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    meta, token = application.auth_store.issue_token("only-laptop")
+    assert application.auth_store.is_configured() is True
+
+    middleware = daemon.build_daemon_middleware(application)
+    assert middleware[0].kwargs["require_auth"] is True
+
+    async with serve_http(application.mcp, middleware=middleware) as mcp_url:
+        base = mcp_url.removesuffix("/mcp")
+        async with httpx2.AsyncClient() as http:
+            with anyio.fail_after(3):
+                while (await http.get(f"{base}/health")).json()["status"] != "ready":
+                    await anyio.sleep(0.01)
+
+            ok = await http.get(f"{base}/api/status", headers={"Authorization": f"Bearer {token}"})
+            assert ok.status_code == 200
+
+            # Revoke the last active token so auth_store.is_configured() becomes False at runtime
+            assert application.auth_store.revoke_token(meta["id"]) is True
+            assert application.auth_store.is_configured() is False
+
+            # Must remain fail-closed (401) for unauthenticated and revoked callers
+            unauth_api = await http.get(f"{base}/api/status")
+            assert unauth_api.status_code == 401
+            revoked_api = await http.get(f"{base}/api/status", headers={"Authorization": f"Bearer {token}"})
+            assert revoked_api.status_code == 401
+            unauth_mcp = await http.post(f"{base}/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            assert unauth_mcp.status_code == 401
+
+            # Deleting auth.json completely at runtime must also stay fail-closed (401)
+            (settings.runtime_dir / "auth.json").unlink()
+            assert application.auth_store.is_configured() is False
+            deleted_api = await http.get(f"{base}/api/status")
+            assert deleted_api.status_code == 401
+
+
+@pytest.mark.anyio
+async def test_lifespan_closes_optin_loggers_even_when_qdrant_client_close_raises(tmp_path, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+    from fastmcp import Client
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.state import OperationLog
+    from test_server import FakeStore
+
+    settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project"),
+        query_log_enabled=True,
+        error_trace_log_enabled=True,
+    )
+
+    class ExplodingCloseClient:
+        async def close(self):
+            raise RuntimeError("qdrant close failure")
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    store = FakeStore()
+    store.client = ExplodingCloseClient()
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda s: (store, OperationLog(s.runtime_dir), {s.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    closed: list[str] = []
+    orig_query_close = application.query_logger.close
+    orig_error_close = application.error_logger.close
+
+    def track_query_close():
+        closed.append("query")
+        orig_query_close()
+
+    def track_error_close():
+        closed.append("error")
+        orig_error_close()
+
+    monkeypatch.setattr(application.query_logger, "close", track_query_close)
+    monkeypatch.setattr(application.error_logger, "close", track_error_close)
+
+    with pytest.raises(RuntimeError, match="qdrant close failure"):
+        async with Client(application.mcp) as client:
+            async with asyncio.timeout(3):
+                while application.runtime_status["state"] != "ready":
+                    await asyncio.sleep(0.01)
+            await client.call_tool("qdrant-find", {"query": "open-file-handle"})
+            application.error_logger.log_exception("test", exc=RuntimeError("open-error-handle"))
+            assert application.query_logger._file._handler is not None
+            assert application.error_logger._file._handler is not None
+
+    assert closed == ["query", "error"]
+    assert application.query_logger._file._handler is None
+    assert application.error_logger._file._handler is None
