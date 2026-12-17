@@ -835,6 +835,7 @@ def create_daemon_application(
     on_idle_shutdown: Any = None,
 ):
     """Register tools/health without touching Qdrant, models or the state DB."""
+    from .dashboard import register_dashboard_and_auth_routes
     from .http_api import register_http_api
 
     runtime = _DaemonRuntime(
@@ -880,4 +881,5 @@ def create_daemon_application(
         return JSONResponse({"status": runtime.status["state"]})
 
     register_http_api(application, runtime)
+    register_dashboard_and_auth_routes(application, runtime)
     return application
