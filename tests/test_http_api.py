@@ -642,6 +642,9 @@ async def test_optin_error_trace_captures_search_failure_while_daemon_log_stays_
     assert "RuntimeError: sensitive-search-boom token=[REDACTED]" in trace_text
     assert "kmcp_secretValue123" not in trace_text
     assert "operation=find" in trace_text
+    assert trace_text.count("Traceback (most recent call last):") == 1
+    assert trace_text.count("operation=") == 1
+    assert "operation=api_find" not in trace_text
 
     query_log_path = settings.runtime_dir / "query.jsonl"
     entries = [json.loads(line) for line in query_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]

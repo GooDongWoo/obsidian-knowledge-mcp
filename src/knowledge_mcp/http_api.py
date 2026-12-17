@@ -92,7 +92,7 @@ def register_http_api(application: Any, runtime: Any) -> None:
             return _unavailable_response(runtime, application)
         except Exception as exc:
             error_logger = getattr(application, "error_logger", None)
-            if error_logger is not None:
+            if error_logger is not None and not getattr(exc, "_kmcp_error_logged", False):
                 try:
                     await run_blocking(
                         error_logger.log_exception,
