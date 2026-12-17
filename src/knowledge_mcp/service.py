@@ -128,9 +128,13 @@ def _daemon_python_executable(platform: str) -> str:
 
 
 def _daemon_run_args(settings: Settings, host: str, port: int) -> list[str]:
-    return [
+    args = [
         "-m",
         "knowledge_mcp.cli",
+    ]
+    if settings.env_file is not None:
+        args.extend(["--env-file", _resolve_path(settings.env_file)])
+    args.extend([
         "daemon",
         "run",
         "--background",
@@ -140,7 +144,8 @@ def _daemon_run_args(settings: Settings, host: str, port: int) -> list[str]:
         str(port),
         "--client",
         settings.client_name,
-    ]
+    ])
+    return args
 
 
 def _decode_service_output(data: bytes | str | None, *, platform: str) -> str:

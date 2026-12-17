@@ -2,13 +2,26 @@
 
 import argparse
 import asyncio
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
+from functools import partial
+import getpass
+import inspect
 import os
+from pathlib import Path
+import socket
 import sys
+from typing import Any
+from urllib.parse import urlsplit
 
+from .auth import AuthStore, ClientAuthStore
 from .config import DEFAULT_DAEMON_HOST as _DEFAULT_DAEMON_HOST
 from .config import DEFAULT_DAEMON_PORT as _DEFAULT_DAEMON_PORT
-from .config import Settings, _load_env_file
+from .config import (
+    Settings,
+    _load_env_file,
+    normalize_daemon_base_url,
+    resolve_local_connect_host,
+)
 from .qdrant_process import ensure_qdrant
 
 # FastMCP reads its settings during import, before main() is entered.
@@ -31,6 +44,140 @@ MODEL_COLLECTIONS = {
 
 DEFAULT_DAEMON_HOST = os.environ.get("KNOWLEDGE_DAEMON_HOST", _DEFAULT_DAEMON_HOST)
 DEFAULT_DAEMON_PORT = int(os.environ.get("KNOWLEDGE_DAEMON_PORT", str(_DEFAULT_DAEMON_PORT)))
+
+_MAIN_ONLY_ERROR = "Only available in main mode (KNOWLEDGE_NODE_ROLE=main)."
+_AUTH_MAIN_ONLY_ERROR = "Auth management commands are only available in main mode (KNOWLEDGE_NODE_ROLE=main)."
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientRuntime:
+    runtime_dir: Path
+    node_role: str
+    daemon_bind_host: str
+    daemon_port: int
+    remote_daemon_url: str | None
+    api_token: str | None
+
+    @property
+    def is_remote_mode(self) -> bool:
+        return self.node_role == "sub"
+
+    @property
+    def effective_daemon_base_url(self) -> str:
+        if self.is_remote_mode:
+            assert self.remote_daemon_url is not None
+            return self.remote_daemon_url
+        return f"http://{resolve_local_connect_host(self.daemon_bind_host)}:{self.daemon_port}"
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    if not kwargs:
+        return fn(*args)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    supported = {
+        key: value
+        for key, value in kwargs.items()
+        if key in params and params[key].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
+    return fn(*args, **supported)
+
+
+def _load_settings(
+    client_name: str,
+    *,
+    load_vault_config: bool = True,
+    env_file: str | None = None,
+) -> Settings:
+    kwargs: dict[str, Any] = {}
+    if not load_vault_config:
+        kwargs["load_vault_config"] = False
+    if env_file is not None:
+        kwargs["env_file"] = env_file
+    return _call_with_supported_kwargs(Settings.from_env, client_name, **kwargs)
+
+
+def _resolve_client_runtime(
+    *,
+    env_file: str | None = None,
+    require_remote_url: bool = True,
+) -> _ClientRuntime:
+    package_project = Path(__file__).resolve().parents[2]
+    if env_file is not None:
+        _load_env_file(package_project, env_file=env_file, override=True)
+    elif (os.environ.get("KNOWLEDGE_ENV_FILE") or "").strip():
+        _load_env_file(package_project)
+
+    node_role = (os.environ.get("KNOWLEDGE_NODE_ROLE") or "main").strip().lower()
+    if node_role not in ("main", "sub"):
+        raise ValueError("node_role must be 'main' or 'sub'")
+
+    raw_remote = (os.environ.get("KNOWLEDGE_REMOTE_DAEMON_URL") or "").strip() or None
+    remote_daemon_url = normalize_daemon_base_url(raw_remote) if raw_remote else None
+    if node_role == "sub" and require_remote_url and not remote_daemon_url:
+        raise ValueError("KNOWLEDGE_REMOTE_DAEMON_URL must be configured when node_role is 'sub'")
+
+    daemon_bind_host = (
+        (os.environ.get("KNOWLEDGE_DAEMON_BIND_HOST") or "").strip()
+        or (os.environ.get("KNOWLEDGE_DAEMON_HOST") or "").strip()
+        or _DEFAULT_DAEMON_HOST
+    )
+    raw_port = os.environ.get("KNOWLEDGE_DAEMON_PORT")
+    if raw_port is None or not raw_port.strip():
+        daemon_port = _DEFAULT_DAEMON_PORT
+    else:
+        try:
+            daemon_port = int(raw_port.strip())
+        except ValueError as exc:
+            raise ValueError(f"KNOWLEDGE_DAEMON_PORT must be an integer, got {raw_port!r}") from exc
+    if not (1 <= daemon_port <= 65535):
+        raise ValueError("daemon_port must be an integer between 1 and 65535")
+
+    project_root = Path(os.environ.get("KNOWLEDGE_PROJECT_ROOT") or package_project).expanduser().resolve()
+    api_token = (os.environ.get("KNOWLEDGE_API_TOKEN") or "").strip() or None
+    return _ClientRuntime(
+        runtime_dir=project_root / ".knowledge",
+        node_role=node_role,
+        daemon_bind_host=daemon_bind_host,
+        daemon_port=daemon_port,
+        remote_daemon_url=remote_daemon_url,
+        api_token=api_token,
+    )
+
+
+def _resolve_client_target(args: argparse.Namespace, ctx: _ClientRuntime) -> tuple[str, int, str, bool]:
+    raw_host = getattr(args, "host", None)
+    raw_port = getattr(args, "port", None)
+    if raw_host is None and raw_port is None and ctx.is_remote_mode:
+        base_url = ctx.effective_daemon_base_url
+        parsed = urlsplit(base_url)
+        target_host = parsed.hostname or ctx.daemon_bind_host
+        target_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return target_host, target_port, base_url, True
+    if raw_host is None and raw_port is None:
+        return ctx.daemon_bind_host, ctx.daemon_port, ctx.effective_daemon_base_url, False
+    target_host = raw_host if raw_host is not None else ctx.daemon_bind_host
+    target_port = raw_port if raw_port is not None else ctx.daemon_port
+    base_url = f"http://{resolve_local_connect_host(target_host)}:{target_port}"
+    return target_host, target_port, base_url, ctx.is_remote_mode
+
+
+def _format_tokens_text(tokens: list[dict[str, Any]]) -> str:
+    if not tokens:
+        return "No tokens issued."
+    lines = []
+    for item in tokens:
+        status = f"revoked ({item['revoked_at']})" if item.get("revoked_at") else "active"
+        last_used = item.get("last_used_at") or "never"
+        lines.append(
+            f"{item['id']}  {item['label']}  {status}  created={item['created_at']}  last_used={last_used}"
+        )
+    return "\n".join(lines)
 
 
 def model_settings(settings: Settings) -> dict[str, Settings]:
@@ -80,13 +227,14 @@ def _split_csv_values(values: list[str] | None) -> list[str] | None:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knowledge-mcp")
+    parser.add_argument("--env-file", default=None, help="Explicit .env profile path to load")
     subparsers = parser.add_subparsers(dest="command")
 
     # serve command
     serve_parser = subparsers.add_parser("serve", help="Run MCP stdio proxy")
     serve_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
-    serve_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-    serve_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    serve_parser.add_argument("--host", default=None, help="Daemon host")
+    serve_parser.add_argument("--port", type=int, default=None, help="Daemon port")
 
     # find command
     find_parser = subparsers.add_parser("find", help="Search the Vault via the running daemon")
@@ -102,8 +250,8 @@ def _parser() -> argparse.ArgumentParser:
     find_parser.add_argument("--no-rerank", action="store_true", help="Disable cross-encoder reranking")
     find_parser.add_argument("--embedding-model", default=None, help="Explicit embedding model name")
     find_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
-    find_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-    find_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    find_parser.add_argument("--host", default=None, help="Daemon host")
+    find_parser.add_argument("--port", type=int, default=None, help="Daemon port")
     find_parser.add_argument("--timeout", type=float, default=30.0, help="HTTP request timeout in seconds")
     find_parser.add_argument("--wait-timeout", type=float, default=120.0, help="Daemon readiness wait timeout in seconds")
     find_parser.add_argument("--no-auto-start", action="store_true", help="Fail instead of starting a stopped daemon")
@@ -113,8 +261,8 @@ def _parser() -> argparse.ArgumentParser:
     # status command
     status_parser = subparsers.add_parser("status", help="Inspect daemon and index status")
     status_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
-    status_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-    status_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    status_parser.add_argument("--host", default=None, help="Daemon host")
+    status_parser.add_argument("--port", type=int, default=None, help="Daemon port")
     status_parser.add_argument("--timeout", type=float, default=5.0, help="HTTP request timeout in seconds")
 
     # sync command
@@ -122,19 +270,52 @@ def _parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--rebuild", action="store_true", help="Delete collection and rebuild index from scratch")
     sync_parser.add_argument("--force-full-hash", action="store_true", help="Read and hash every source even when file stats match")
     sync_parser.add_argument("--text", action="store_true", help="Print human-readable summary instead of JSON")
-    sync_parser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-    sync_parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+    sync_parser.add_argument("--host", default=None, help="Daemon host")
+    sync_parser.add_argument("--port", type=int, default=None, help="Daemon port")
     sync_parser.add_argument("--timeout", type=float, default=300.0, help="HTTP request timeout in seconds")
     sync_parser.add_argument("--wait-timeout", type=float, default=120.0, help="Daemon readiness wait timeout in seconds")
     sync_parser.add_argument("--no-auto-start", action="store_true", help="Fail instead of starting a stopped daemon")
     sync_parser.add_argument("--no-wait", action="store_true", help="Fail immediately if daemon is still starting")
     sync_parser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
 
+    # auth command
+    auth_parser = subparsers.add_parser("auth", help="Manage daemon authentication and bearer tokens")
+    auth_sub = auth_parser.add_subparsers(dest="auth_action")
+    auth_set_pw = auth_sub.add_parser(
+        "set-password",
+        help="Set or rotate daemon password and provision a local-main bearer token",
+    )
+    auth_set_pw.add_argument("--password-stdin", action="store_true", help="Read password from stdin without prompt")
+    auth_tokens = auth_sub.add_parser("tokens", help="List issued bearer tokens")
+    auth_tokens.add_argument("--json", dest="as_json", action="store_true", help="Output token list as JSON")
+    auth_revoke = auth_sub.add_parser("revoke", help="Revoke an issued bearer token by ID")
+    auth_revoke.add_argument("token_id", help="Token ID to revoke")
+
+    # login and logout commands
+    login_parser = subparsers.add_parser("login", help="Authenticate with a daemon and save a client bearer token")
+    login_parser.add_argument(
+        "url",
+        nargs="?",
+        default=None,
+        help="Daemon base URL (defaults to configured remote or local daemon URL)",
+    )
+    login_parser.add_argument("--label", default=None, help="Client device label (defaults to hostname)")
+    login_parser.add_argument("--password-stdin", action="store_true", help="Read password from stdin without prompt")
+    login_parser.add_argument("--timeout", type=float, default=10.0, help="HTTP request timeout in seconds")
+
+    logout_parser = subparsers.add_parser("logout", help="Remove a stored client bearer token for a daemon URL")
+    logout_parser.add_argument(
+        "url",
+        nargs="?",
+        default=None,
+        help="Daemon base URL (defaults to configured remote or local daemon URL)",
+    )
+
     # daemon command
     def _add_daemon_target_args(subparser: argparse.ArgumentParser) -> None:
         subparser.add_argument("--client", choices=("codex", "claude-code", "antigravity"), default="codex")
-        subparser.add_argument("--host", default=DEFAULT_DAEMON_HOST, help="Daemon host")
-        subparser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help="Daemon port")
+        subparser.add_argument("--host", default=None, help="Daemon host")
+        subparser.add_argument("--port", type=int, default=None, help="Daemon port")
 
     daemon_parser = subparsers.add_parser("daemon", help="Manage background knowledge-mcp daemon")
     daemon_sub = daemon_parser.add_subparsers(dest="daemon_action")
@@ -218,16 +399,107 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     command = args.command or "serve"
     client_name = getattr(args, "client", "codex")
-    host = getattr(args, "host", DEFAULT_DAEMON_HOST)
-    port = getattr(args, "port", DEFAULT_DAEMON_PORT)
+    env_file = getattr(args, "env_file", None)
 
     try:
+        if command == "auth":
+            daemon_client.configure_console_utf8()
+            settings = _load_settings(client_name, load_vault_config=False, env_file=env_file)
+            if settings.is_remote_mode:
+                print(_AUTH_MAIN_ONLY_ERROR, file=sys.stderr)
+                return 1
+            action = getattr(args, "auth_action", None)
+            auth_store = AuthStore(settings.runtime_dir, static_token=settings.api_token)
+            if action == "set-password":
+                if args.password_stdin:
+                    password = sys.stdin.read().rstrip("\r\n")
+                else:
+                    password = getpass.getpass("New daemon password: ")
+                    confirm = getpass.getpass("Confirm daemon password: ")
+                    if password != confirm:
+                        print("Passwords do not match.", file=sys.stderr)
+                        return 1
+                auth_store.set_password(password)
+                for existing in auth_store.list_tokens():
+                    if existing.get("label") == "local-main" and existing.get("revoked_at") is None:
+                        auth_store.revoke_token(existing["id"])
+                token_meta, raw_token = auth_store.issue_token("local-main")
+                ClientAuthStore(settings.runtime_dir).save_token(
+                    settings.effective_daemon_base_url,
+                    token=raw_token,
+                    token_id=token_meta["id"],
+                    label="local-main",
+                )
+                print(
+                    f"Password updated and local-main token provisioned "
+                    f"(id={token_meta['id']}, url={settings.effective_daemon_base_url})."
+                )
+                return 0
+            if action == "tokens":
+                tokens = auth_store.list_tokens()
+                if args.as_json:
+                    print(daemon_client.format_json({"tokens": tokens}))
+                else:
+                    print(_format_tokens_text(tokens))
+                return 0
+            if action == "revoke":
+                if auth_store.revoke_token(args.token_id):
+                    print(f"Token revoked: {args.token_id}")
+                    return 0
+                print(f"Token not found or already revoked: {args.token_id}", file=sys.stderr)
+                return 1
+            print("Specify an auth action: set-password, tokens, or revoke.", file=sys.stderr)
+            return 1
+
+        if command == "login":
+            daemon_client.configure_console_utf8()
+            ctx = _resolve_client_runtime(env_file=env_file, require_remote_url=args.url is None)
+            target_url = normalize_daemon_base_url(args.url) if args.url else ctx.effective_daemon_base_url
+            label = (args.label or "").strip() or socket.gethostname() or "client"
+            if args.password_stdin:
+                password = sys.stdin.read().rstrip("\r\n")
+            else:
+                password = getpass.getpass("Daemon password: ")
+            result = daemon_client.login_via_daemon(
+                target_url,
+                password=password,
+                label=label,
+                timeout=args.timeout,
+            )
+            saved_label = str(result.get("label") or label)
+            ClientAuthStore(ctx.runtime_dir).save_token(
+                target_url,
+                token=result["token"],
+                token_id=result["token_id"],
+                label=saved_label,
+            )
+            print(f"Logged in to {target_url} (token_id={result['token_id']}, label={saved_label}).")
+            return 0
+
+        if command == "logout":
+            daemon_client.configure_console_utf8()
+            ctx = _resolve_client_runtime(env_file=env_file, require_remote_url=args.url is None)
+            target_url = normalize_daemon_base_url(args.url) if args.url else ctx.effective_daemon_base_url
+            removed = ClientAuthStore(ctx.runtime_dir).remove_token(target_url)
+            if removed:
+                print(f"Removed stored credentials for {target_url}.")
+            else:
+                print(f"No stored credentials found for {target_url}.")
+            return 0
+
         if command in {"find", "status", "sync"}:
             daemon_client.configure_console_utf8()
+            ctx = _resolve_client_runtime(env_file=env_file)
+            host, port, base_url, remote_mode = _resolve_client_target(args, ctx)
+            token = ClientAuthStore(ctx.runtime_dir).get_token(base_url, env_token=ctx.api_token)
 
             def _launch_daemon() -> int:
                 try:
-                    return start_daemon_process(Settings.from_env(client_name), port=port, host=host)
+                    return start_daemon_process(
+                        _load_settings(client_name, env_file=env_file),
+                        port=port,
+                        host=host,
+                    )
                 except TimeoutError as exc:
                     raise daemon_client.DaemonTimeoutError(str(exc), code="startup_timeout") from None
 
@@ -250,45 +522,69 @@ def main(argv: list[str] | None = None) -> int:
                     if value is not None:
                         payload[field] = value
 
-                result = daemon_client.find_via_daemon(
+                result = _call_with_supported_kwargs(
+                    daemon_client.find_via_daemon,
                     host,
                     port,
                     payload,
                     timeout=args.timeout,
                     wait_timeout=args.wait_timeout,
-                    auto_start=not args.no_auto_start,
+                    auto_start=False if remote_mode else not args.no_auto_start,
                     wait=not args.no_wait,
-                    start_daemon=_launch_daemon,
+                    start_daemon=None if remote_mode else _launch_daemon,
+                    token=token,
+                    base_url=base_url,
+                    remote_mode=remote_mode,
                 )
                 print(daemon_client.format_find_text(result) if args.text else daemon_client.format_json(result))
                 return daemon_client.EXIT_OK
 
             if command == "status":
-                result = daemon_client.status_via_daemon(host, port, timeout=args.timeout)
+                result = _call_with_supported_kwargs(
+                    daemon_client.status_via_daemon,
+                    host,
+                    port,
+                    timeout=args.timeout,
+                    token=token,
+                    base_url=base_url,
+                    remote_mode=remote_mode,
+                )
                 print(daemon_client.format_status_text(result) if args.text else daemon_client.format_json(result))
                 return daemon_client.EXIT_OK
 
-            result = daemon_client.sync_via_daemon(
+            result = _call_with_supported_kwargs(
+                daemon_client.sync_via_daemon,
                 host,
                 port,
                 rebuild=args.rebuild,
                 force_full_hash=args.force_full_hash,
                 timeout=args.timeout,
                 wait_timeout=args.wait_timeout,
-                auto_start=not args.no_auto_start,
+                auto_start=False if remote_mode else not args.no_auto_start,
                 wait=not args.no_wait,
-                start_daemon=_launch_daemon,
+                start_daemon=None if remote_mode else _launch_daemon,
+                token=token,
+                base_url=base_url,
+                remote_mode=remote_mode,
             )
             print(daemon_client.format_sync_text(result) if args.text else daemon_client.format_json(result))
             return daemon_client.EXIT_OK if daemon_client.sync_succeeded(result) else daemon_client.EXIT_ERROR
 
         daemon_action = (getattr(args, "daemon_action", None) or "status") if command == "daemon" else None
         if command == "daemon" and daemon_action in {"stop", "status", "uninstall"}:
-            settings = Settings.from_env(client_name, load_vault_config=False)
+            settings = _load_settings(client_name, load_vault_config=False, env_file=env_file)
         else:
-            settings = Settings.from_env(client_name)
+            settings = _load_settings(client_name, env_file=env_file)
+
+        if command in {"daemon", "index", "rebuild", "backfill-embedding-text"} and settings.is_remote_mode:
+            print(_MAIN_ONLY_ERROR, file=sys.stderr)
+            return 1
 
         if command == "daemon":
+            raw_host = getattr(args, "host", None)
+            raw_port = getattr(args, "port", None)
+            host = raw_host if raw_host is not None else settings.daemon_bind_host
+            port = raw_port if raw_port is not None else settings.daemon_port
             action = daemon_action
             if action == "start":
                 if is_daemon_running(port=port, host=host):
@@ -341,12 +637,32 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
 
         if command == "serve":
-            if not is_daemon_running(port=port, host=host):
-                start_daemon_process(settings, port=port, host=host)
             import anyio
             from .proxy import run_stdio_proxy
 
-            anyio.run(run_stdio_proxy, f"http://{host}:{port}/mcp", settings)
+            raw_host = getattr(args, "host", None)
+            raw_port = getattr(args, "port", None)
+            if settings.is_remote_mode:
+                if raw_host is None and raw_port is None:
+                    base_url = settings.effective_daemon_base_url
+                    mcp_url = settings.effective_mcp_url
+                else:
+                    host = raw_host if raw_host is not None else settings.daemon_bind_host
+                    port = raw_port if raw_port is not None else settings.daemon_port
+                    base_url = f"http://{resolve_local_connect_host(host)}:{port}"
+                    mcp_url = f"{base_url}/mcp"
+                token = ClientAuthStore(settings.runtime_dir).get_token(base_url, env_token=settings.api_token)
+                anyio.run(partial(run_stdio_proxy, token=token, remote_mode=True), mcp_url, settings)
+                return 0
+
+            host = raw_host if raw_host is not None else settings.daemon_bind_host
+            port = raw_port if raw_port is not None else settings.daemon_port
+            base_url = f"http://{resolve_local_connect_host(host)}:{port}"
+            mcp_url = f"{base_url}/mcp"
+            if not is_daemon_running(port=port, host=host):
+                start_daemon_process(settings, port=port, host=host)
+            token = ClientAuthStore(settings.runtime_dir).get_token(base_url, env_token=settings.api_token)
+            anyio.run(partial(run_stdio_proxy, token=token, remote_mode=False), mcp_url, settings)
             return 0
 
         if command == "backfill-embedding-text":
