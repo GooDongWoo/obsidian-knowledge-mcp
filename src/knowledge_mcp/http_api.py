@@ -9,6 +9,9 @@ from fastmcp.exceptions import ToolError
 from pydantic import ValidationError
 from starlette.responses import JSONResponse
 
+from .auth import current_auth_identity
+from .state import run_blocking
+
 
 _FIND_ALLOWED_KEYS = frozenset({
     "query",
@@ -24,6 +27,11 @@ _FIND_ALLOWED_KEYS = frozenset({
     "rerank",
 })
 _SYNC_ALLOWED_KEYS = frozenset({"rebuild", "force_full_hash"})
+
+
+def _current_client_label() -> str:
+    identity = current_auth_identity.get()
+    return identity.label if identity is not None else "local"
 
 
 def _error(code: str, message: str, status_code: int) -> JSONResponse:
@@ -77,12 +85,24 @@ def register_http_api(application: Any, runtime: Any) -> None:
             return _error("validation_error", "Field 'query' is required.", 422)
 
         try:
-            results = await application.find(**payload)
+            results = await application.find(**payload, transport="http")
         except ValidationError:
             return _error("validation_error", "Invalid search parameters.", 422)
         except ToolError:
             return _unavailable_response(runtime, application)
-        except Exception:
+        except Exception as exc:
+            error_logger = getattr(application, "error_logger", None)
+            if error_logger is not None:
+                try:
+                    await run_blocking(
+                        error_logger.log_exception,
+                        "api_find",
+                        exc=exc,
+                        client_label=_current_client_label(),
+                        path="/api/find",
+                    )
+                except Exception:
+                    pass
             return _error("search_failed", "Search failed; inspect knowledge-index-status.", 500)
 
         return JSONResponse({"result": results})
@@ -111,7 +131,19 @@ def register_http_api(application: Any, runtime: Any) -> None:
             if runtime.stopping or application.store is None:
                 return _error("daemon_unavailable", "Initialization failed or server is stopping; inspect knowledge-index-status.", 503)
             return _error("sync_failed", "Index sync failed; inspect knowledge-index-status.", 500)
-        except Exception:
+        except Exception as exc:
+            error_logger = getattr(application, "error_logger", None)
+            if error_logger is not None:
+                try:
+                    await run_blocking(
+                        error_logger.log_exception,
+                        "api_sync",
+                        exc=exc,
+                        client_label=_current_client_label(),
+                        path="/api/sync",
+                    )
+                except Exception:
+                    pass
             return _error("sync_failed", "Index sync failed; inspect knowledge-index-status.", 500)
 
         return JSONResponse(result)
