@@ -665,10 +665,13 @@ def test_run_daemon_injects_idle_middleware_and_restores_sigterm_handler(setting
     assert captured["pid_exists_during_run"] is True
     assert not (settings.runtime_dir / "daemon.pid").exists()
     middleware = captured["kwargs"]["middleware"]
-    assert len(middleware) == 1
+    assert len(middleware) == 2
     assert isinstance(middleware[0], Middleware)
-    assert middleware[0].cls is daemon._IdleActivityMiddleware
-    assert middleware[0].kwargs["runtime"] is application.daemon_runtime
+    assert middleware[0].cls is daemon._AuthMiddleware
+    assert middleware[0].kwargs["auth_store"] is application.auth_store
+    assert isinstance(middleware[1], Middleware)
+    assert middleware[1].cls is daemon._IdleActivityMiddleware
+    assert middleware[1].kwargs["runtime"] is application.daemon_runtime
 
 
 @pytest.mark.anyio
@@ -849,3 +852,370 @@ def test_start_daemon_process_propagates_and_clears_knowledge_config_path(tmp_pa
 
     assert captured_envs[0]["KNOWLEDGE_CONFIG_PATH"] == str(custom_cfg.resolve())
     assert "KNOWLEDGE_CONFIG_PATH" not in captured_envs[1]
+
+
+@pytest.mark.parametrize("err_code", [__import__("errno").EADDRNOTAVAIL, 10049])
+def test_wait_for_bind_address_retries_eaddrnotavail_and_succeeds(tmp_path, err_code):
+    import knowledge_mcp.daemon as daemon
+
+    attempts = 0
+    slept: list[float] = []
+    now = 0.0
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def bind(self, addr):
+            nonlocal attempts
+            attempts += 1
+            assert addr == ("100.64.0.10", 28765)
+            if attempts < 3:
+                raise OSError(err_code, "Cannot assign requested address")
+
+    with daemon.daemon_logging(tmp_path), patch("knowledge_mcp.daemon.socket.socket", return_value=FakeSocket()):
+        daemon.wait_for_bind_address(
+            "100.64.0.10",
+            28765,
+            retry_seconds=5.0,
+            retry_interval=2.0,
+            sleep=fake_sleep,
+            clock=fake_clock,
+        )
+
+    assert attempts == 3
+    assert slept == [2.0, 2.0]
+    log_text = (tmp_path / "daemon.log").read_text(encoding="utf-8")
+    assert "daemon_bind_waiting" in log_text
+
+
+def test_wait_for_bind_address_times_out_cleanly():
+    import errno
+    import knowledge_mcp.daemon as daemon
+
+    slept: list[float] = []
+    now = 0.0
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        slept.append(seconds)
+        now += seconds
+
+    class AlwaysUnavailableSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def bind(self, addr):
+            raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+
+    with patch("knowledge_mcp.daemon.socket.socket", return_value=AlwaysUnavailableSocket()):
+        with pytest.raises(TimeoutError, match="Bind address 100.64.0.10:28765 did not become available within 5.0s"):
+            daemon.wait_for_bind_address(
+                "100.64.0.10",
+                28765,
+                retry_seconds=5.0,
+                retry_interval=2.0,
+                sleep=fake_sleep,
+                clock=fake_clock,
+            )
+
+    assert slept == [2.0, 2.0, 1.0]
+
+
+@pytest.mark.parametrize("err_code", [__import__("errno").EADDRINUSE, 10048, __import__("errno").EACCES])
+def test_wait_for_bind_address_fails_fast_on_eaddrinuse_and_other_errors(err_code):
+    import knowledge_mcp.daemon as daemon
+
+    slept: list[float] = []
+
+    class FailingSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def bind(self, addr):
+            raise OSError(err_code, "Address already in use")
+
+    with patch("knowledge_mcp.daemon.socket.socket", return_value=FailingSocket()):
+        with pytest.raises(OSError) as exc_info:
+            daemon.wait_for_bind_address(
+                "100.64.0.10",
+                28765,
+                retry_seconds=10.0,
+                retry_interval=2.0,
+                sleep=slept.append,
+                clock=lambda: 0.0,
+            )
+    assert exc_info.value.errno == err_code
+    assert slept == []
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "::", "[::]"])
+def test_wait_for_bind_address_skips_loopback_and_wildcard(host):
+    import knowledge_mcp.daemon as daemon
+
+    with patch("knowledge_mcp.daemon.socket.socket") as mock_socket:
+        daemon.wait_for_bind_address(host, 28765, retry_seconds=5.0, retry_interval=1.0)
+    mock_socket.assert_not_called()
+
+
+def test_ensure_bind_auth_policy_enforces_fail_closed_on_non_loopback(tmp_path):
+    import knowledge_mcp.daemon as daemon
+    from knowledge_mcp.auth import AuthStore
+
+    unconfigured = AuthStore(tmp_path / "none")
+    daemon.ensure_bind_auth_policy("127.0.0.1", unconfigured)
+    daemon.ensure_bind_auth_policy("localhost", unconfigured)
+    daemon.ensure_bind_auth_policy("::1", unconfigured)
+
+    for remote_host in ("0.0.0.0", "100.64.0.10", "::"):
+        with pytest.raises(
+            RuntimeError,
+            match="Refusing to bind to non-loopback address without authentication configured",
+        ):
+            daemon.ensure_bind_auth_policy(remote_host, unconfigured)
+
+    with_static = AuthStore(tmp_path / "static", static_token="kmcp_static_secret")
+    daemon.ensure_bind_auth_policy("100.64.0.10", with_static)
+    daemon.ensure_bind_auth_policy("0.0.0.0", with_static)
+
+    with_password = AuthStore(tmp_path / "pw")
+    with_password.set_password("strongpass123")
+    daemon.ensure_bind_auth_policy("100.64.0.10", with_password)
+
+    with_token = AuthStore(tmp_path / "tok")
+    with_token.issue_token("laptop")
+    daemon.ensure_bind_auth_policy("100.64.0.10", with_token)
+
+
+@pytest.mark.parametrize("host,expected", [
+    ("0.0.0.0", "http://127.0.0.1:28765/health"),
+    ("::", "http://127.0.0.1:28765/health"),
+    ("[::]", "http://127.0.0.1:28765/health"),
+    ("100.64.0.10", "http://100.64.0.10:28765/health"),
+])
+def test_is_daemon_running_translates_wildcard_host_to_loopback(host, expected):
+    class DummyResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    with patch("urllib.request.urlopen", return_value=DummyResponse()) as mock_open:
+        assert is_daemon_running(port=28765, host=host) is True
+        assert mock_open.call_args.args[0] == expected
+
+
+def test_run_daemon_wires_allowed_hosts_wildcard_and_middleware(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import knowledge_mcp.daemon as daemon
+    from starlette.middleware import Middleware
+
+    base_settings = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
+
+    # 1. Fail-closed on non-loopback without auth configured
+    with pytest.raises(RuntimeError, match="Refusing to bind to non-loopback address"):
+        daemon._run_daemon(base_settings, host="100.64.0.10", port=28765)
+
+    # 2. Explicit allowed_hosts + CLI --host + auth configured
+    remote_settings = replace(
+        base_settings,
+        daemon_bind_host="100.64.0.10",
+        allowed_hosts=("main-pc.ts.net",),
+        api_token="kmcp_test_token",
+        bind_retry_seconds=12.0,
+        bind_retry_interval=1.5,
+    )
+    app = daemon.create_daemon_application(remote_settings)
+    captured: dict[str, object] = {}
+    wait_calls: list[tuple] = []
+
+    monkeypatch.setattr(app.mcp, "run", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(daemon, "create_daemon_application", lambda _: app)
+    monkeypatch.setattr(
+        daemon,
+        "wait_for_bind_address",
+        lambda host, port, **kw: wait_calls.append((host, port, kw)),
+    )
+
+    daemon._run_daemon(remote_settings, host="100.64.0.99", port=29000)
+
+    assert wait_calls == [("100.64.0.99", 29000, {"retry_seconds": 12.0, "retry_interval": 1.5})]
+    assert captured["host_origin_protection"] is True
+    assert captured["allowed_hosts"] == [
+        "127.0.0.1",
+        "localhost",
+        "[::1]",
+        "100.64.0.10",
+        "main-pc.ts.net",
+        "100.64.0.99",
+    ]
+    mw = captured["middleware"]
+    assert len(mw) == 2
+    assert isinstance(mw[0], Middleware) and mw[0].cls is daemon._AuthMiddleware
+    assert isinstance(mw[1], Middleware) and mw[1].cls is daemon._IdleActivityMiddleware
+
+    # 3. Wildcard allowed_hosts=["*"] disables host_origin_protection and omits allowed_hosts
+    wildcard_settings = replace(
+        base_settings,
+        allowed_hosts=("*",),
+        api_token="kmcp_test_token",
+    )
+    app2 = daemon.create_daemon_application(wildcard_settings)
+    captured2: dict[str, object] = {}
+    monkeypatch.setattr(app2.mcp, "run", lambda **kw: captured2.update(kw))
+    monkeypatch.setattr(daemon, "create_daemon_application", lambda _: app2)
+
+    daemon._run_daemon(wildcard_settings, host="0.0.0.0", port=28765)
+
+    assert captured2["host_origin_protection"] is False
+    assert "allowed_hosts" not in captured2
+    assert len(captured2["middleware"]) == 2
+
+
+def test_start_daemon_process_propagates_remote_and_logging_env_vars(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+    env_file = tmp_path / "custom.env"
+    env_file.write_text("KNOWLEDGE_DAEMON_PORT=29123\n", encoding="utf-8")
+
+    fake_service = MagicMock()
+    fake_service.status.return_value = MagicMock(installed=False)
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_spawn(cmd, *, cwd, env, **kwargs):
+        captured_envs.append(env)
+        proc = MagicMock(pid=4321)
+        proc.poll.return_value = None
+        return MagicMock(process=proc, broke_away=True)
+
+    full_settings = replace(
+        Settings.from_paths(vault_root=vault, project_root=project),
+        daemon_bind_host="100.64.0.10",
+        daemon_port=29123,
+        allowed_hosts=("100.64.0.10", "main-pc.ts.net"),
+        api_token="kmcp_env_secret",
+        bind_retry_seconds=45.0,
+        bind_retry_interval=3.0,
+        query_log_enabled=True,
+        error_trace_log_enabled=True,
+        env_file=env_file,
+    )
+    plain_settings = Settings.from_paths(vault_root=vault, project_root=project)
+    monkeypatch.setenv("KNOWLEDGE_ALLOWED_HOSTS", "stale.example")
+    monkeypatch.setenv("KNOWLEDGE_API_TOKEN", "stale_token")
+    monkeypatch.setenv("KNOWLEDGE_ENV_FILE", str(tmp_path / "stale.env"))
+
+    with patch("knowledge_mcp.daemon.get_service_manager", return_value=fake_service), \
+         patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True, False, False, True]), \
+         patch("knowledge_mcp.daemon.spawn_detached", side_effect=fake_spawn):
+        assert start_daemon_process(full_settings, port=29123, host="100.64.0.10", timeout=5.0) == 4321
+        assert start_daemon_process(plain_settings, port=28765, host="127.0.0.1", timeout=5.0) == 4321
+
+    env0 = captured_envs[0]
+    assert env0["KNOWLEDGE_DAEMON_BIND_HOST"] == "100.64.0.10"
+    assert env0["KNOWLEDGE_DAEMON_PORT"] == "29123"
+    assert env0["KNOWLEDGE_ALLOWED_HOSTS"] == "100.64.0.10,main-pc.ts.net"
+    assert env0["KNOWLEDGE_API_TOKEN"] == "kmcp_env_secret"
+    assert env0["KNOWLEDGE_BIND_RETRY_SECONDS"] == "45.0"
+    assert env0["KNOWLEDGE_BIND_RETRY_INTERVAL"] == "3.0"
+    assert env0["KNOWLEDGE_QUERY_LOG_ENABLED"] == "true"
+    assert env0["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] == "true"
+    assert env0["KNOWLEDGE_ENV_FILE"] == str(env_file)
+
+    env1 = captured_envs[1]
+    assert env1["KNOWLEDGE_DAEMON_BIND_HOST"] == "127.0.0.1"
+    assert env1["KNOWLEDGE_DAEMON_PORT"] == "28765"
+    assert "KNOWLEDGE_ALLOWED_HOSTS" not in env1
+    assert "KNOWLEDGE_API_TOKEN" not in env1
+    assert "KNOWLEDGE_ENV_FILE" not in env1
+    assert env1["KNOWLEDGE_QUERY_LOG_ENABLED"] == "false"
+    assert env1["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] == "false"
+
+
+@pytest.mark.anyio
+async def test_daemon_runtime_logs_bootstrap_and_sync_exceptions_when_optin_enabled(tmp_path, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+    from fastmcp import Client
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.state import OperationLog
+    from test_server import FakeStore
+
+    # Bootstrap failure trace
+    boot_settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "v1", project_root=tmp_path / "p1"),
+        error_trace_log_enabled=True,
+    )
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: (_ for _ in ()).throw(RuntimeError("boot-boom-kmcp_tok1")))
+    boot_app = daemon.create_daemon_application(boot_settings)
+    async with Client(boot_app.mcp):
+        async with asyncio.timeout(3):
+            while boot_app.runtime_status["state"] != "error":
+                await asyncio.sleep(0.01)
+
+    boot_trace = (boot_settings.runtime_dir / "error-trace.log").read_text(encoding="utf-8")
+    assert "operation=bootstrap" in boot_trace
+    assert "boot-boom-[REDACTED]" in boot_trace
+    assert "kmcp_tok1" not in boot_trace
+
+    # Sync failure trace
+    sync_settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "v2", project_root=tmp_path / "p2"),
+        error_trace_log_enabled=True,
+    )
+    sync_calls = 0
+
+    class FailOnSecondSync:
+        async def sync(self, **kwargs):
+            nonlocal sync_calls
+            sync_calls += 1
+            if sync_calls == 1:
+                return IndexRunSummary(unchanged=1)
+            raise RuntimeError("sync-boom-kmcp_tok2")
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda s: (FakeStore(), OperationLog(s.runtime_dir), {s.dense_model: FailOnSecondSync()}),
+    )
+    sync_app = daemon.create_daemon_application(sync_settings)
+    async with Client(sync_app.mcp) as client:
+        async with asyncio.timeout(3):
+            while sync_app.runtime_status["state"] != "ready":
+                await asyncio.sleep(0.01)
+        res = await client.call_tool("knowledge-index-sync", {}, raise_on_error=False)
+        assert res.is_error
+
+    sync_trace = (sync_settings.runtime_dir / "error-trace.log").read_text(encoding="utf-8")
+    assert "operation=sync" in sync_trace
+    assert "sync-boom-[REDACTED]" in sync_trace
+    assert "kmcp_tok2" not in sync_trace

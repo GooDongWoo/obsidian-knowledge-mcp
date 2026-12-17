@@ -10,7 +10,15 @@ from sse_starlette.sse import AppStatus
 
 
 @asynccontextmanager
-async def serve_http(mcp, requests=None, *, json_response=False):
+async def serve_http(
+    mcp,
+    requests=None,
+    *,
+    json_response=False,
+    middleware=None,
+    allowed_hosts=None,
+    host_origin_protection=True,
+):
     # sse-starlette's process-wide drain flag assumes one Uvicorn server per
     # process. These tests reuse the interpreter for many servers; an old
     # shutdown watcher otherwise closes a later server's legacy SSE response.
@@ -21,11 +29,17 @@ async def serve_http(mcp, requests=None, *, json_response=False):
     listener.bind(("127.0.0.1", 0))
     listener.listen()
     port = listener.getsockname()[1]
-    app = mcp.http_app(
-        path="/mcp", host_origin_protection=True,
-        allowed_hosts=["127.0.0.1", "localhost"], allowed_origins=[],
-        json_response=json_response,
-    )
+    http_kwargs = {
+        "path": "/mcp",
+        "host_origin_protection": host_origin_protection,
+        "allowed_origins": [],
+        "json_response": json_response,
+    }
+    if host_origin_protection:
+        http_kwargs["allowed_hosts"] = allowed_hosts or ["127.0.0.1", "localhost"]
+    if middleware is not None:
+        http_kwargs["middleware"] = middleware
+    app = mcp.http_app(**http_kwargs)
     if requests is not None:
         original_app = app
 

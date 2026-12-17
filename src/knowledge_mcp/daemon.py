@@ -2,22 +2,36 @@
 
 import asyncio
 import atexit
-import math
 from dataclasses import asdict
 from contextlib import asynccontextmanager, contextmanager
+import errno
+from http.cookies import CookieError, SimpleCookie
 import io
+import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
 from typing import Any
 import urllib.request
 
-from .config import DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, Settings
+from .auth import AuthIdentity, AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, current_auth_identity
+from .config import (
+    DEFAULT_DAEMON_HOST,
+    DEFAULT_DAEMON_PORT,
+    Settings,
+    is_loopback_host,
+    is_wildcard_host,
+    resolve_local_connect_host,
+)
+from .optin_logging import OptInErrorTraceLogger, OptInQueryLogger
+from .runtime_settings import RuntimeSettings, RuntimeSettingsStore
 from .service import get_service_manager, spawn_detached
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
 
@@ -33,9 +47,19 @@ _EVENT_CODES = {
     "runtime_stdout",
     "runtime_stderr",
     "daemon_starting",
+    "daemon_bind_waiting",
     "daemon_failed",
     "daemon_idle_shutdown",
 }
+
+_BIND_RETRY_ERRNOS = frozenset({errno.EADDRNOTAVAIL, 10049})
+_PUBLIC_AUTH_PATHS = frozenset({"/health", "/dashboard", "/api/auth/login", "/api/auth/logout"})
+_UNAUTHORIZED_BODY = json.dumps({"code": "unauthorized", "error": "Authentication required."}).encode("utf-8")
+_UNAUTHORIZED_HEADERS = [
+    (b"content-type", b"application/json"),
+    (b"content-length", str(len(_UNAUTHORIZED_BODY)).encode("ascii")),
+    (b"www-authenticate", b"Bearer"),
+]
 
 
 class _EventFormatter(logging.Formatter):
@@ -130,13 +154,59 @@ _STDLIB_URLOPEN = urllib.request.urlopen
 
 def is_daemon_running(port: int = DEFAULT_DAEMON_PORT, host: str = DEFAULT_DAEMON_HOST) -> bool:
     """Check HTTP liveness, independently of model/index readiness."""
-    url = f"http://{host}:{port}/health"
+    connect_host = resolve_local_connect_host(host)
+    url = f"http://{connect_host}:{port}/health"
     try:
         opener = urllib.request.urlopen if urllib.request.urlopen is not _STDLIB_URLOPEN else _LOCAL_OPENER.open
         with opener(url, timeout=1.0) as response:
             return response.status == 200
     except Exception:
         return False
+
+
+def wait_for_bind_address(
+    host: str,
+    port: int,
+    *,
+    retry_seconds: float = 60.0,
+    retry_interval: float = 2.0,
+    sleep: Any = time.sleep,
+    clock: Any = time.monotonic,
+) -> None:
+    """Wait until a non-loopback, non-wildcard NIC IP is assigned and bindable."""
+    if is_loopback_host(host) or is_wildcard_host(host):
+        return
+
+    clean_host = (host or "").strip()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        clean_host = clean_host[1:-1]
+    family = socket.AF_INET6 if ":" in clean_host else socket.AF_INET
+    deadline = clock() + retry_seconds
+
+    while True:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.bind((clean_host, port))
+            return
+        except OSError as exc:
+            if exc.errno not in _BIND_RETRY_ERRNOS and getattr(exc, "winerror", None) not in _BIND_RETRY_ERRNOS:
+                raise
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Bind address {host}:{port} did not become available within {retry_seconds}s"
+                ) from exc
+            logging.getLogger(__name__).warning("", extra={"event_code": "daemon_bind_waiting"})
+            sleep(min(retry_interval, remaining))
+
+
+def ensure_bind_auth_policy(host: str, auth_store: AuthStore) -> None:
+    """Refuse to expose a non-loopback listener when authentication is unconfigured."""
+    if not is_loopback_host(host) and not auth_store.is_configured():
+        raise RuntimeError(
+            "Refusing to bind to non-loopback address without authentication configured. "
+            "Run 'knowledge-mcp auth set-password' or set KNOWLEDGE_API_TOKEN."
+        )
 
 
 def start_daemon_process(
@@ -221,6 +291,24 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_INFERENCE_PRECISION"] = settings.inference_precision
     env["KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES"] = str(settings.daemon_idle_timeout_minutes)
     env["KNOWLEDGE_DAEMON_BACKGROUND"] = "1"
+    env["KNOWLEDGE_DAEMON_BIND_HOST"] = host
+    env["KNOWLEDGE_DAEMON_PORT"] = str(port)
+    if settings.allowed_hosts:
+        env["KNOWLEDGE_ALLOWED_HOSTS"] = ",".join(settings.allowed_hosts)
+    else:
+        env.pop("KNOWLEDGE_ALLOWED_HOSTS", None)
+    if settings.api_token is not None:
+        env["KNOWLEDGE_API_TOKEN"] = settings.api_token
+    else:
+        env.pop("KNOWLEDGE_API_TOKEN", None)
+    env["KNOWLEDGE_BIND_RETRY_SECONDS"] = str(settings.bind_retry_seconds)
+    env["KNOWLEDGE_BIND_RETRY_INTERVAL"] = str(settings.bind_retry_interval)
+    env["KNOWLEDGE_QUERY_LOG_ENABLED"] = "true" if settings.query_log_enabled else "false"
+    env["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] = "true" if settings.error_trace_log_enabled else "false"
+    if settings.env_file is not None:
+        env["KNOWLEDGE_ENV_FILE"] = str(settings.env_file)
+    else:
+        env.pop("KNOWLEDGE_ENV_FILE", None)
     if settings.config_path is not None:
         env["KNOWLEDGE_CONFIG_PATH"] = str(settings.config_path)
     else:
@@ -359,22 +447,33 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
 
     try:
         application = create_daemon_application(settings)
+        ensure_bind_auth_policy(host, application.auth_store)
+        wait_for_bind_address(
+            host,
+            port,
+            retry_seconds=settings.bind_retry_seconds,
+            retry_interval=settings.bind_retry_interval,
+        )
         mcp = application.mcp
 
-        from starlette.middleware import Middleware
         import threading
 
+        allowed = list(settings.effective_allowed_hosts)
         run_kwargs: dict[str, Any] = {
             "transport": "http",
             "host": host,
             "port": port,
             "path": "/mcp",
-            "host_origin_protection": True,
-            "allowed_hosts": [host, "127.0.0.1", "localhost", "[::1]"],
         }
-        runtime = getattr(application, "daemon_runtime", None)
-        if isinstance(runtime, _DaemonRuntime):
-            run_kwargs["middleware"] = [Middleware(_IdleActivityMiddleware, runtime=runtime)]
+        if "*" in allowed:
+            run_kwargs["host_origin_protection"] = False
+        else:
+            clean_host = (host or "").strip()
+            if clean_host and not is_wildcard_host(clean_host) and clean_host not in allowed:
+                allowed.append(clean_host)
+            run_kwargs["host_origin_protection"] = True
+            run_kwargs["allowed_hosts"] = allowed
+        run_kwargs["middleware"] = build_daemon_middleware(application)
 
         previous_sigterm = None
         in_main_thread = threading.current_thread() is threading.main_thread()
@@ -389,6 +488,100 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
                 signal.signal(signal.SIGTERM, previous_sigterm)
     finally:
         cleanup_pid()
+
+
+class _AuthMiddleware:
+    """Pure ASGI authentication middleware supporting Bearer tokens and /api/* session cookies."""
+
+    def __init__(self, app: Any, *, auth_store: AuthStore) -> None:
+        self.app = app
+        self.auth_store = auth_store
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path in _PUBLIC_AUTH_PATHS:
+            token = current_auth_identity.set(None)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                current_auth_identity.reset(token)
+            return
+
+        if self.auth_store is None or not await run_blocking(self.auth_store.is_configured):
+            identity: AuthIdentity | None = AuthIdentity(
+                token_id="local",
+                label="local",
+                method="none",
+            )
+        else:
+            identity = await self._authenticate_request(scope, path)
+            if identity is None:
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": _UNAUTHORIZED_HEADERS,
+                })
+                await send({
+                    "type": "http.response.body",
+                    "body": _UNAUTHORIZED_BODY,
+                    "more_body": False,
+                })
+                return
+
+        token = current_auth_identity.set(identity)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            current_auth_identity.reset(token)
+
+    async def _authenticate_request(self, scope: dict[str, Any], path: str) -> AuthIdentity | None:
+        auth_header: str | None = None
+        cookie_headers: list[str] = []
+        for raw_name, raw_value in scope.get("headers", ()):
+            name = raw_name.lower()
+            if name == b"authorization" and auth_header is None:
+                auth_header = raw_value.decode("latin-1")
+            elif name == b"cookie":
+                cookie_headers.append(raw_value.decode("latin-1"))
+
+        if auth_header:
+            parts = auth_header.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                bearer = parts[1].strip()
+                if bearer:
+                    identity = await run_blocking(self.auth_store.authenticate_bearer, bearer)
+                    if identity is not None:
+                        return identity
+
+        if path.startswith("/api/") and cookie_headers:
+            cookie: SimpleCookie = SimpleCookie()
+            try:
+                cookie.load("; ".join(cookie_headers))
+            except CookieError:
+                return None
+            morsel = cookie.get(SESSION_COOKIE_NAME)
+            if morsel is not None and morsel.value:
+                return await run_blocking(self.auth_store.verify_session_cookie, morsel.value)
+
+        return None
+
+
+def build_daemon_middleware(application: Any) -> list[Any]:
+    """Build Starlette ASGI middleware stack for the daemon without top-level Starlette import."""
+    from starlette.middleware import Middleware
+
+    middlewares: list[Any] = []
+    auth_store = getattr(application, "auth_store", None)
+    if auth_store is not None:
+        middlewares.append(Middleware(_AuthMiddleware, auth_store=auth_store))
+    runtime = getattr(application, "daemon_runtime", None)
+    if isinstance(runtime, _DaemonRuntime):
+        middlewares.append(Middleware(_IdleActivityMiddleware, runtime=runtime))
+    return middlewares
 
 
 class _IdleActivityMiddleware:
@@ -501,9 +694,15 @@ class _DaemonRuntime:
             self.status.update(state="error", phase="stopped")
             self.status["last_error"] = self.status["last_error"] or "startup_cancelled"
             raise
-        except Exception:
+        except Exception as exc:
             self.status.update(state="error", phase="idle", last_error="bootstrap_failed")
             logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"})
+            error_logger = getattr(getattr(self, "application", None), "error_logger", None)
+            if error_logger is not None:
+                try:
+                    await run_blocking(error_logger.log_exception, "bootstrap", exc=exc)
+                except Exception:
+                    pass
         finally:
             self.record_activity()
             self.dependencies_ready.set()
@@ -542,8 +741,21 @@ class _DaemonRuntime:
                     self.status.update(state="error", phase="idle", last_error="sync_cancelled")
                     await self.record_failure("sync_cancelled")
                     raise
-                except Exception:
+                except Exception as exc:
                     self.status.update(state="error", phase="idle", last_error="sync_failed")
+                    error_logger = getattr(getattr(self, "application", None), "error_logger", None)
+                    if error_logger is not None:
+                        identity = current_auth_identity.get()
+                        label = identity.label if identity is not None else "local"
+                        try:
+                            await run_blocking(
+                                error_logger.log_exception,
+                                "sync",
+                                exc=exc,
+                                client_label=label,
+                            )
+                        except Exception:
+                            pass
                     await self.record_failure("sync_failed")
                     raise ToolError("Index sync failed; inspect knowledge-index-status.") from None
         finally:
@@ -588,6 +800,13 @@ class _DaemonRuntime:
                     client = getattr(selected, "client", None)
                     if client is not None:
                         await client.close()
+                for attr in ("query_logger", "error_logger"):
+                    optin_logger = getattr(self.application, attr, None)
+                    if optin_logger is not None:
+                        try:
+                            optin_logger.close()
+                        except Exception:
+                            pass
 
 
 def create_daemon_application(
@@ -610,6 +829,27 @@ def create_daemon_application(
     runtime.application = application
     application.runtime_status = runtime.status
     application.daemon_runtime = runtime
+    application.auth_store = AuthStore(settings.runtime_dir, static_token=settings.api_token)
+    application.login_rate_limiter = LoginRateLimiter()
+    application.runtime_settings_store = RuntimeSettingsStore(
+        settings.runtime_dir,
+        defaults=RuntimeSettings(
+            query_log_enabled=settings.query_log_enabled,
+            error_trace_log_enabled=settings.error_trace_log_enabled,
+        ),
+    )
+    application.query_logger = OptInQueryLogger(
+        settings.runtime_dir,
+        application.runtime_settings_store,
+        max_bytes=positive_env_int("KNOWLEDGE_QUERY_LOG_MAX_BYTES", 5_242_880),
+        backup_count=positive_env_int("KNOWLEDGE_QUERY_LOG_BACKUP_COUNT", 3),
+    )
+    application.error_logger = OptInErrorTraceLogger(
+        settings.runtime_dir,
+        application.runtime_settings_store,
+        max_bytes=positive_env_int("KNOWLEDGE_ERROR_TRACE_LOG_MAX_BYTES", 2_097_152),
+        backup_count=positive_env_int("KNOWLEDGE_ERROR_TRACE_LOG_BACKUP_COUNT", 3),
+    )
 
     @application.mcp.tool(name="knowledge-index-sync", description="Trigger synchronization of the local Vault index.")
     async def knowledge_index_sync(rebuild: bool = False, force_full_hash: bool = False) -> dict[str, Any]:
@@ -619,7 +859,7 @@ def create_daemon_application(
     async def health(request):
         from starlette.responses import JSONResponse
 
-        return JSONResponse({"status": runtime.status["state"], "pid": os.getpid()})
+        return JSONResponse({"status": runtime.status["state"]})
 
     register_http_api(application, runtime)
     return application

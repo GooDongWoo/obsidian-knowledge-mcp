@@ -470,3 +470,224 @@ async def test_api_find_uses_vault_config_limits_and_status_reports_config_sourc
             over_limit = await http.post(f"{base}/api/find", json={"query": "ok", "limit": 31})
             assert over_limit.status_code == 422
             assert over_limit.json()["code"] == "validation_error"
+
+
+@pytest.mark.anyio
+async def test_auth_middleware_wire_health_401_session_and_per_client_query_logging(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import json
+    from fastmcp.client.transports import StreamableHttpTransport
+    from knowledge_mcp.auth import SESSION_COOKIE_NAME
+
+    settings = replace(_daemon_settings(tmp_path), query_log_enabled=True)
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (FakeStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    application.auth_store.set_password("dashboard-pass-123")
+    home_meta, home_token = application.auth_store.issue_token("home-laptop")
+    work_meta, work_token = application.auth_store.issue_token("work-pc")
+    session_cookie = application.auth_store.create_session_cookie()
+
+    async with serve_http(
+        application.mcp,
+        middleware=daemon.build_daemon_middleware(application),
+    ) as mcp_url:
+        base = _api_base(mcp_url)
+        async with httpx2.AsyncClient() as http:
+            with anyio.fail_after(3):
+                while True:
+                    health = await http.get(f"{base}/health")
+                    assert health.status_code == 200
+                    body = health.json()
+                    assert "pid" not in body
+                    if body["status"] == "ready":
+                        break
+                    await anyio.sleep(0.01)
+
+            # Unauthenticated requests to /api/* and /mcp fail with 401 + Bearer challenge
+            for method, path, payload in (
+                ("GET", "/api/status", None),
+                ("POST", "/api/find", {"query": "secret"}),
+                ("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            ):
+                kwargs = {"json": payload} if payload is not None else {}
+                resp = await http.request(method, f"{base}{path}", **kwargs)
+                assert resp.status_code == 401
+                assert resp.json()["code"] == "unauthorized"
+                assert resp.headers.get("www-authenticate") == "Bearer"
+
+            # Valid session cookie authenticates /api/*, not /mcp
+            session_status = await http.get(
+                f"{base}/api/status",
+                headers={"Cookie": f"{SESSION_COOKIE_NAME}={session_cookie}"},
+            )
+            assert session_status.status_code == 200
+            assert session_status.json()["state"] == "ready"
+
+            mcp_with_cookie = await http.post(
+                f"{base}/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={"Cookie": f"{SESSION_COOKIE_NAME}={session_cookie}"},
+            )
+            assert mcp_with_cookie.status_code == 401
+
+            # Client 1 (home-laptop) authenticates /api/find over HTTP
+            http_find = await http.post(
+                f"{base}/api/find",
+                json={
+                    "query": "홈 랩톱 검색어",
+                    "document_type": ["diary"],
+                    "created_from": "2025-01-01",
+                    "include_private": True,
+                },
+                headers={"Authorization": f"Bearer {home_token}"},
+            )
+            assert http_find.status_code == 200
+            assert len(http_find.json()["result"]) == 1
+
+            # Client 2 (work-pc) authenticates /mcp (qdrant-find) over Streamable HTTP
+            work_transport = StreamableHttpTransport(
+                mcp_url,
+                headers={"Authorization": f"Bearer {work_token}"},
+            )
+            async with Client(work_transport) as work_client:
+                mcp_res = await work_client.call_tool("qdrant-find", {"query": "회사 PC 검색어"})
+                assert not mcp_res.is_error
+
+    # Verify opt-in query.jsonl recorded both with distinct client labels, token_ids, and transports
+    query_log_path = settings.runtime_dir / "query.jsonl"
+    assert query_log_path.is_file()
+    entries = [json.loads(line) for line in query_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 2
+
+    http_entry = entries[0]
+    assert http_entry["client_label"] == "home-laptop"
+    assert http_entry["token_id"] == home_meta["id"]
+    assert http_entry["transport"] == "http"
+    assert http_entry["query"] == "홈 랩톱 검색어"
+    assert http_entry["filters"] == {
+        "document_type": ["diary"],
+        "created_from": "2025-01-01",
+        "include_private": True,
+    }
+    assert http_entry["result_count"] == 1
+    assert http_entry["error_code"] is None
+
+    mcp_entry = entries[1]
+    assert mcp_entry["client_label"] == "work-pc"
+    assert mcp_entry["token_id"] == work_meta["id"]
+    assert mcp_entry["transport"] == "mcp"
+    assert mcp_entry["query"] == "회사 PC 검색어"
+    assert mcp_entry["result_count"] == 1
+    assert mcp_entry["error_code"] is None
+
+    # state.sqlite3 MUST remain payload-free
+    db_text = application.operation_log.database_text_for_test()
+    for sensitive in ("홈 랩톱 검색어", "회사 PC 검색어", "home-laptop", "work-pc", home_token, work_token, "note.md"):
+        assert sensitive not in db_text
+
+
+@pytest.mark.anyio
+async def test_optin_error_trace_captures_search_failure_while_daemon_log_stays_scrubbed(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import json
+
+    settings = replace(_daemon_settings(tmp_path), query_log_enabled=True, error_trace_log_enabled=True)
+
+    class ExplodingStore(FakeStore):
+        async def hybrid_search(self, request):
+            raise RuntimeError("sensitive-search-boom token=kmcp_secretValue123")
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (ExplodingStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    with daemon.daemon_logging(settings.runtime_dir):
+        application = daemon.create_daemon_application(settings)
+        async with serve_http(
+            application.mcp,
+            middleware=daemon.build_daemon_middleware(application),
+        ) as mcp_url:
+            base = _api_base(mcp_url)
+            async with httpx2.AsyncClient() as http:
+                with anyio.fail_after(3):
+                    while (await http.get(f"{base}/api/status")).json()["state"] != "ready":
+                        await anyio.sleep(0.01)
+
+                failed = await http.post(f"{base}/api/find", json={"query": "에러유발쿼리"})
+                assert failed.status_code == 500
+                assert failed.json()["code"] == "search_failed"
+                assert "sensitive" not in failed.text
+
+    trace_path = settings.runtime_dir / "error-trace.log"
+    assert trace_path.is_file()
+    trace_text = trace_path.read_text(encoding="utf-8")
+    assert "RuntimeError: sensitive-search-boom token=[REDACTED]" in trace_text
+    assert "kmcp_secretValue123" not in trace_text
+    assert "operation=find" in trace_text
+
+    query_log_path = settings.runtime_dir / "query.jsonl"
+    entries = [json.loads(line) for line in query_log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 1
+    assert entries[0]["error_code"] == "search_failed"
+    assert entries[0]["result_count"] == 0
+    assert entries[0]["transport"] == "http"
+
+    daemon_log_text = "".join(p.read_text(encoding="utf-8") for p in settings.runtime_dir.glob("daemon.log*"))
+    assert "sensitive-search-boom" not in daemon_log_text
+    assert "kmcp_secretValue123" not in daemon_log_text
+    assert "에러유발쿼리" not in daemon_log_text
+
+
+@pytest.mark.anyio
+async def test_allowed_hosts_accepts_tailscale_ip_and_rejects_evil_host(tmp_path, monkeypatch):
+    settings = _daemon_settings(tmp_path)
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (FakeStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    async with serve_http(
+        application.mcp,
+        middleware=daemon.build_daemon_middleware(application),
+        allowed_hosts=["127.0.0.1", "100.64.0.10", "main-pc.ts.net"],
+    ) as mcp_url:
+        base = _api_base(mcp_url)
+        async with httpx2.AsyncClient() as http:
+            with anyio.fail_after(3):
+                while (await http.get(f"{base}/api/status")).json()["state"] != "ready":
+                    await anyio.sleep(0.01)
+
+            ts_ip = await http.get(f"{base}/api/status", headers={"Host": "100.64.0.10:28765"})
+            assert ts_ip.status_code == 200
+
+            ts_dns = await http.get(f"{base}/api/status", headers={"Host": "main-pc.ts.net:28765"})
+            assert ts_dns.status_code == 200
+
+            evil = await http.get(f"{base}/api/status", headers={"Host": "evil.example.com"})
+            assert evil.status_code == 421

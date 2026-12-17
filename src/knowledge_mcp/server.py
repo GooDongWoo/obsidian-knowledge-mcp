@@ -11,6 +11,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from mcp.types import TextContent
 
+from .auth import current_auth_identity
 from .config import Settings
 from .state import OperationLog, run_blocking
 from .vault_config import VaultConfig
@@ -26,6 +27,11 @@ class KnowledgeApplication:
     indexers: dict[str, Any] = field(default_factory=dict)
     index_snapshot: dict[str, Any] = field(default_factory=dict)
     daemon_runtime: Any = None
+    auth_store: Any = None
+    login_rate_limiter: Any = None
+    runtime_settings_store: Any = None
+    query_logger: Any = None
+    error_logger: Any = None
 
     def _vault_config(self) -> VaultConfig:
         return getattr(self.settings, "vault_config", None) or VaultConfig.default()
@@ -44,6 +50,7 @@ class KnowledgeApplication:
         limit: int | None = None,
         embedding_model: Literal["dragonkue/BGE-m3-ko"] | None = None,
         rerank: bool = True,
+        transport: str = "mcp",
     ) -> list[dict[str, Any]]:
         from .search import SearchRequest, SearchResult
 
@@ -74,22 +81,92 @@ class KnowledgeApplication:
             },
             context={"max_limit": retrieval.max_limit},
         )
+        identity = current_auth_identity.get()
+        client_label = identity.label if identity is not None else "local"
+        token_id = identity.token_id if identity is not None else "local"
+        raw_filters = {
+            "document_type": request.document_type,
+            "file_type": request.file_type,
+            "created_from": request.created_from.isoformat() if request.created_from is not None else None,
+            "created_to": request.created_to.isoformat() if request.created_to is not None else None,
+            "modified_from": request.modified_from.isoformat() if request.modified_from is not None else None,
+            "modified_to": request.modified_to.isoformat() if request.modified_to is not None else None,
+            "include_private": request.include_private if request.include_private else None,
+            "embedding_model": embedding_model,
+        }
+        filters = {key: value for key, value in raw_filters.items() if value is not None}
+
         started = time.perf_counter()
         try:
             results: list[SearchResult] = await self.store.hybrid_search(request)
-        except Exception:
-            await run_blocking(self.operation_log.record_query,
-                elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
-                rerank_requested=request.rerank, error_code="search_failed",
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+            await run_blocking(
+                self.operation_log.record_query,
+                elapsed_ms=elapsed_ms,
+                rerank_requested=request.rerank,
+                error_code="search_failed",
             )
+            if self.error_logger is not None:
+                try:
+                    await run_blocking(
+                        self.error_logger.log_exception,
+                        "find",
+                        exc=exc,
+                        client_label=client_label,
+                        path=transport,
+                    )
+                except Exception:
+                    pass
+            if self.query_logger is not None:
+                try:
+                    await run_blocking(
+                        self.query_logger.log_query,
+                        client_label=client_label,
+                        token_id=token_id,
+                        transport=transport,
+                        query=request.query,
+                        filters=filters,
+                        limit=request.limit,
+                        rerank_requested=request.rerank,
+                        rerank_applied=False,
+                        result_count=0,
+                        elapsed_ms=elapsed_ms,
+                        error_code="search_failed",
+                    )
+                except Exception:
+                    pass
             raise
-        await run_blocking(self.operation_log.record_query,
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
+        rerank_applied = bool(results) and all(result.rerank_applied for result in results)
+        error_code = next((result.rerank_error for result in results if result.rerank_error), None)
+        await run_blocking(
+            self.operation_log.record_query,
             results=results,
             rerank_requested=request.rerank,
-            rerank_applied=bool(results) and all(result.rerank_applied for result in results),
-            error_code=next((result.rerank_error for result in results if result.rerank_error), None),
-            elapsed_ms=round((time.perf_counter() - started) * 1000, 3),
+            rerank_applied=rerank_applied,
+            error_code=error_code,
+            elapsed_ms=elapsed_ms,
         )
+        if self.query_logger is not None:
+            try:
+                await run_blocking(
+                    self.query_logger.log_query,
+                    client_label=client_label,
+                    token_id=token_id,
+                    transport=transport,
+                    query=request.query,
+                    filters=filters,
+                    limit=request.limit,
+                    rerank_requested=request.rerank,
+                    rerank_applied=rerank_applied,
+                    result_count=len(results),
+                    elapsed_ms=elapsed_ms,
+                    error_code=error_code,
+                )
+            except Exception:
+                pass
         return [result.model_dump() for result in results]
 
     async def status(self) -> dict[str, Any]:
