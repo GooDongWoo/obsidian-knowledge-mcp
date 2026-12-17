@@ -2,6 +2,8 @@ from pathlib import Path
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import pytest
+
 
 
 def test_cli_accepts_full_rebuild():
@@ -216,15 +218,17 @@ def test_serve_proxy_starts_daemon_and_proxies(tmp_path, monkeypatch):
 
 
 def test_daemon_default_port_is_28765():
+    from knowledge_mcp import cli
     from knowledge_mcp.cli import _parser
     from knowledge_mcp.config import DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_URL
     from knowledge_mcp.proxy import create_stdio_proxy
     import inspect
 
     assert DEFAULT_DAEMON_PORT == 28765
+    assert cli.DEFAULT_DAEMON_PORT == 28765
     assert DEFAULT_DAEMON_URL == "http://127.0.0.1:28765/mcp"
-    assert _parser().parse_args(["serve"]).port == 28765
-    assert _parser().parse_args(["daemon", "start"]).port == 28765
+    assert _parser().parse_args(["serve"]).port is None
+    assert _parser().parse_args(["daemon", "start"]).port is None
     assert inspect.signature(create_stdio_proxy).parameters["daemon_url"].default == "http://127.0.0.1:28765/mcp"
 
 
@@ -722,3 +726,299 @@ def test_cli_daemon_stop_status_uninstall_recover_with_invalid_yaml_and_missing_
     for failing_args in (["daemon", "start"], ["daemon", "install"], ["daemon", "run"]):
         assert cli.main(failing_args) == 1
         assert "not found" in capsys.readouterr().err
+
+
+def test_cli_auth_set_password_provisions_local_token_and_tokens_revoke(tmp_path, monkeypatch, capsys):
+    import io
+    import json
+    import sys
+    from knowledge_mcp import cli
+    from knowledge_mcp.auth import AuthStore, ClientAuthStore
+
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "main")
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("KNOWLEDGE_API_TOKEN", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_BIND_HOST", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_HOST", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_PORT", raising=False)
+
+    runtime_dir = project / ".knowledge"
+    secret_pw = "super-secret-pass-123"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(secret_pw + "\n"))
+
+    assert cli.main(["auth", "set-password", "--password-stdin"]) == 0
+    captured = capsys.readouterr()
+    assert secret_pw not in captured.out
+    assert secret_pw not in captured.err
+    assert "kmcp_" not in captured.out
+    assert "kmcp_" not in captured.err
+
+    auth_store = AuthStore(runtime_dir)
+    assert auth_store.verify_password(secret_pw) is True
+
+    client_store = ClientAuthStore(runtime_dir)
+    saved_token = client_store.get_token("http://127.0.0.1:28765")
+    assert saved_token is not None and saved_token.startswith("kmcp_")
+    identity = auth_store.authenticate_bearer(saved_token)
+    assert identity is not None
+    assert identity.label == "local-main"
+    first_token_id = identity.token_id
+
+    assert cli.main(["auth", "tokens", "--json"]) == 0
+    tokens_out = json.loads(capsys.readouterr().out)
+    token_items = tokens_out["tokens"] if isinstance(tokens_out, dict) else tokens_out
+    assert len(token_items) == 1
+    assert token_items[0]["id"] == first_token_id
+    assert token_items[0]["label"] == "local-main"
+    assert "token_hash" not in token_items[0]
+
+    assert cli.main(["auth", "tokens"]) == 0
+    text_out = capsys.readouterr().out
+    assert first_token_id in text_out
+    assert "local-main" in text_out
+
+    # Rotating password revokes the previous local-main token and provisions a fresh one.
+    second_pw = "rotated-secret-pass-456"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(second_pw + "\n"))
+    assert cli.main(["auth", "set-password", "--password-stdin"]) == 0
+    rotated_out = capsys.readouterr()
+    assert second_pw not in rotated_out.out
+    assert "kmcp_" not in rotated_out.out
+    assert auth_store.authenticate_bearer(saved_token) is None
+
+    new_saved_token = client_store.get_token("http://127.0.0.1:28765")
+    assert new_saved_token is not None and new_saved_token != saved_token
+    new_identity = auth_store.authenticate_bearer(new_saved_token)
+    assert new_identity is not None and new_identity.label == "local-main"
+
+    # Revoking active token succeeds (exit 0); revoking again or unknown id fails (exit 1).
+    assert cli.main(["auth", "revoke", new_identity.token_id]) == 0
+    assert new_identity.token_id in capsys.readouterr().out
+    assert auth_store.authenticate_bearer(new_saved_token) is None
+
+    assert cli.main(["auth", "revoke", new_identity.token_id]) == 1
+    assert capsys.readouterr().err.strip()
+    assert cli.main(["auth", "revoke", "nonexistent-id"]) == 1
+    assert capsys.readouterr().err.strip()
+
+
+def test_cli_login_and_logout_persist_and_remove_client_token(tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+    from knowledge_mcp import cli
+    from knowledge_mcp.auth import ClientAuthStore
+
+    project = tmp_path / "sub_project"
+    project.mkdir()
+    remote_url = "http://100.64.0.10:28765"
+
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "sub")
+    monkeypatch.setenv("KNOWLEDGE_REMOTE_DAEMON_URL", remote_url)
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("KNOWLEDGE_VAULT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_API_TOKEN", raising=False)
+
+    login_calls = []
+
+    def fake_login(base_url, *, password, label, timeout=10.0):
+        login_calls.append((base_url, password, label, timeout))
+        return {
+            "token": "kmcp_sub_secret_token",
+            "token_id": "tok_sub_01",
+            "label": label,
+        }
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.login_via_daemon", fake_login)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("remote-admin-pass\n"))
+
+    assert cli.main(["login", "--label", "office-laptop", "--password-stdin", "--timeout", "15"]) == 0
+    out = capsys.readouterr()
+    assert login_calls == [(remote_url, "remote-admin-pass", "office-laptop", 15.0)]
+    assert "tok_sub_01" in out.out
+    assert "office-laptop" in out.out
+    assert "kmcp_sub_secret_token" not in out.out
+    assert "remote-admin-pass" not in out.out
+
+    client_store = ClientAuthStore(project / ".knowledge")
+    assert client_store.get_token(remote_url) == "kmcp_sub_secret_token"
+
+    assert cli.main(["logout"]) == 0
+    assert remote_url in capsys.readouterr().out
+    assert client_store.get_token(remote_url) is None
+
+    # Second logout is idempotent and exits 0.
+    assert cli.main(["logout"]) == 0
+    assert capsys.readouterr().out.strip()
+
+
+def test_cli_sub_mode_blocks_local_commands_and_routes_remote(tmp_path, monkeypatch, capsys):
+    from knowledge_mcp import cli
+    from knowledge_mcp.auth import ClientAuthStore
+
+    project = tmp_path / "sub_project"
+    project.mkdir()
+    remote_url = "http://100.64.0.10:28765"
+
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "sub")
+    monkeypatch.setenv("KNOWLEDGE_REMOTE_DAEMON_URL", remote_url)
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("KNOWLEDGE_VAULT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_API_TOKEN", raising=False)
+
+    ClientAuthStore(project / ".knowledge").save_token(
+        remote_url,
+        token="kmcp_saved_sub_token",
+        token_id="tok_saved",
+        label="sub-box",
+    )
+
+    # Local-only commands fail fast in sub mode.
+    for blocked in (
+        ["daemon", "start"],
+        ["daemon", "stop"],
+        ["daemon", "status"],
+        ["daemon", "install"],
+        ["index"],
+        ["rebuild"],
+        ["backfill-embedding-text"],
+    ):
+        assert cli.main(blocked) == 1
+        assert "Only available in main mode (KNOWLEDGE_NODE_ROLE=main)." in capsys.readouterr().err
+
+    for blocked_auth in (["auth", "tokens"], ["auth", "revoke", "abc"]):
+        assert cli.main(blocked_auth) == 1
+        assert "Auth management commands are only available in main mode (KNOWLEDGE_NODE_ROLE=main)." in capsys.readouterr().err
+
+    # find, status, sync route to remote_daemon_url with saved token and remote_mode=True.
+    captured_find = {}
+    captured_status = {}
+    captured_sync = {}
+
+    def fake_find(host, port, payload, **kwargs):
+        captured_find.update(host=host, port=port, payload=payload, kwargs=kwargs)
+        return {"result": []}
+
+    def fake_status(host, port, **kwargs):
+        captured_status.update(host=host, port=port, kwargs=kwargs)
+        return {"state": "ready", "phase": "idle", "collection": "c1", "point_count": 3, "status": "completed"}
+
+    def fake_sync(host, port, **kwargs):
+        captured_sync.update(host=host, port=port, kwargs=kwargs)
+        return {"m1": {"status": "completed", "added": 0, "changed": 0, "deleted": 0, "unchanged": 1, "skipped": 0, "failed": 0, "error_codes": []}}
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
+    monkeypatch.setattr("knowledge_mcp.daemon_client.status_via_daemon", fake_status)
+    monkeypatch.setattr("knowledge_mcp.daemon_client.sync_via_daemon", fake_sync)
+
+    assert cli.main(["find", "원격검색"]) == 0
+    capsys.readouterr()
+    assert captured_find["kwargs"]["base_url"] == remote_url
+    assert captured_find["kwargs"]["token"] == "kmcp_saved_sub_token"
+    assert captured_find["kwargs"]["remote_mode"] is True
+    assert captured_find["kwargs"]["auto_start"] is False
+    assert captured_find["kwargs"]["start_daemon"] is None
+
+    assert cli.main(["status"]) == 0
+    capsys.readouterr()
+    assert captured_status["kwargs"]["base_url"] == remote_url
+    assert captured_status["kwargs"]["token"] == "kmcp_saved_sub_token"
+    assert captured_status["kwargs"]["remote_mode"] is True
+
+    assert cli.main(["sync"]) == 0
+    capsys.readouterr()
+    assert captured_sync["kwargs"]["base_url"] == remote_url
+    assert captured_sync["kwargs"]["token"] == "kmcp_saved_sub_token"
+    assert captured_sync["kwargs"]["remote_mode"] is True
+    assert captured_sync["kwargs"]["auto_start"] is False
+    assert captured_sync["kwargs"]["start_daemon"] is None
+
+    # serve in sub mode never checks or starts a local daemon, and passes remote_mode=True + token.
+    def unexpected_local(*args, **kwargs):
+        raise AssertionError("sub mode must never touch local daemon lifecycle")
+
+    proxy_calls = []
+
+    async def fake_run_stdio_proxy(daemon_url, settings, timeout=None, *, token=None, remote_mode=False):
+        proxy_calls.append((daemon_url, settings, token, remote_mode))
+
+    monkeypatch.setattr(cli, "is_daemon_running", unexpected_local)
+    monkeypatch.setattr(cli, "start_daemon_process", unexpected_local)
+    monkeypatch.setattr("knowledge_mcp.proxy.run_stdio_proxy", fake_run_stdio_proxy)
+
+    assert cli.main(["serve"]) == 0
+    assert len(proxy_calls) == 1
+    assert proxy_calls[0][0] == f"{remote_url}/mcp"
+    assert proxy_calls[0][2] == "kmcp_saved_sub_token"
+    assert proxy_calls[0][3] is True
+
+
+@pytest.mark.env_loading
+def test_cli_env_file_flag_selects_profile(tmp_path, monkeypatch, capsys):
+    from knowledge_mcp import cli
+
+    sub_project = tmp_path / "sub_profile_project"
+    sub_project.mkdir()
+    profile = tmp_path / ".env.sub"
+    profile.write_text(
+        "\n".join([
+            "KNOWLEDGE_NODE_ROLE=sub",
+            "KNOWLEDGE_REMOTE_DAEMON_URL=http://100.64.0.99:29900",
+            f"KNOWLEDGE_PROJECT_ROOT={sub_project}",
+            "KNOWLEDGE_API_TOKEN=profile-token-xyz",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Seed stale env values that --env-file must override (and register profile keys for monkeypatch cleanup).
+    monkeypatch.setenv("KNOWLEDGE_NODE_ROLE", "main")
+    monkeypatch.setenv("KNOWLEDGE_REMOTE_DAEMON_URL", "http://127.0.0.1:11111")
+    monkeypatch.setenv("KNOWLEDGE_API_TOKEN", "stale-token")
+    monkeypatch.delenv("KNOWLEDGE_PROJECT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_VAULT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_BIND_HOST", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_PORT", raising=False)
+
+    captured = {}
+
+    def fake_status(host, port, **kwargs):
+        captured.update(host=host, port=port, kwargs=kwargs)
+        return {"state": "ready", "phase": "idle", "collection": "c1", "point_count": 1, "status": "completed"}
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client.status_via_daemon", fake_status)
+
+    assert cli.main(["--env-file", str(profile), "status"]) == 0
+    capsys.readouterr()
+    assert captured["kwargs"]["base_url"] == "http://100.64.0.99:29900"
+    assert captured["kwargs"]["token"] == "profile-token-xyz"
+    assert captured["kwargs"]["remote_mode"] is True
+
+    # Also verify --env-file updates daemon bind host and port for main profiles when --host/--port omitted.
+    main_vault = tmp_path / "main_vault"
+    main_project = tmp_path / "main_project"
+    main_vault.mkdir()
+    main_project.mkdir()
+    main_profile = tmp_path / ".env.main"
+    main_profile.write_text(
+        "\n".join([
+            "KNOWLEDGE_NODE_ROLE=main",
+            f"KNOWLEDGE_VAULT_ROOT={main_vault}",
+            f"KNOWLEDGE_PROJECT_ROOT={main_project}",
+            "KNOWLEDGE_DAEMON_BIND_HOST=100.64.0.5",
+            "KNOWLEDGE_DAEMON_PORT=29123",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    run_recorded = []
+    monkeypatch.setattr(cli, "run_daemon", lambda s, *, host, port, background: run_recorded.append((s, host, port, background)))
+
+    assert cli.main(["--env-file", str(main_profile), "daemon", "run"]) == 0
+    assert len(run_recorded) == 1
+    assert run_recorded[0][1] == "100.64.0.5"
+    assert run_recorded[0][2] == 29123
+    assert run_recorded[0][0].env_file == main_profile.resolve()

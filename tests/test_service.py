@@ -550,3 +550,51 @@ def test_launchd_user_service_install_boots_out_before_overwriting_existing_plis
     ]
     assert plistlib.loads(mgr.plist_path.read_bytes())["RunAtLoad"] is True
 
+
+def test_service_renders_env_file_arg_across_windows_systemd_launchd(service_settings, tmp_path):
+    from dataclasses import replace
+
+    env_profile = tmp_path / "profiles" / ".env.home"
+    env_profile.parent.mkdir(parents=True)
+    env_profile.write_text("KNOWLEDGE_NODE_ROLE=main\n", encoding="utf-8")
+    resolved_env = str(env_profile.resolve())
+
+    with_env = replace(service_settings, env_file=env_profile)
+    without_env = replace(service_settings, env_file=None)
+    home = tmp_path / "home"
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+
+    # Windows Task Scheduler XML
+    win_with = service.get_service_manager(with_env, platform="win32").render_xml("on-demand")
+    win_args_with = ET.fromstring(win_with).findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
+    assert f"--env-file {resolved_env}" in win_args_with or f'--env-file "{resolved_env}"' in win_args_with
+    assert win_args_with.index("--env-file") < win_args_with.index("daemon run")
+
+    win_without = service.get_service_manager(without_env, platform="win32").render_xml("on-demand")
+    win_args_without = ET.fromstring(win_without).findtext("t:Actions/t:Exec/t:Arguments", namespaces=ns)
+    assert "--env-file" not in win_args_without
+
+    # Linux systemd --user unit
+    sysd_with = service.get_service_manager(with_env, platform="linux", home_dir=home).render_unit()
+    exec_line_with = next(line for line in sysd_with.splitlines() if line.startswith("ExecStart="))
+    assert "--env-file" in exec_line_with
+    assert resolved_env in exec_line_with
+    assert exec_line_with.index("--env-file") < exec_line_with.index("daemon run")
+
+    sysd_without = service.get_service_manager(without_env, platform="linux", home_dir=home).render_unit()
+    exec_line_without = next(line for line in sysd_without.splitlines() if line.startswith("ExecStart="))
+    assert "--env-file" not in exec_line_without
+
+    # macOS launchd LaunchAgent plist
+    plist_with = plistlib.loads(
+        service.get_service_manager(with_env, platform="darwin", home_dir=home).render_plist("on-demand")
+    )
+    prog_with = plist_with["ProgramArguments"]
+    assert prog_with[1:7] == ["-m", "knowledge_mcp.cli", "--env-file", resolved_env, "daemon", "run"]
+
+    plist_without = plistlib.loads(
+        service.get_service_manager(without_env, platform="darwin", home_dir=home).render_plist("on-demand")
+    )
+    assert "--env-file" not in plist_without["ProgramArguments"]
+
+
