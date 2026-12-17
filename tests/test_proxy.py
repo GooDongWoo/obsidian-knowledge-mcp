@@ -310,3 +310,152 @@ def test_invalid_environment_timeout_uses_bounded_default(value, monkeypatch):
     proxy = create_stdio_proxy()
     guard = proxy.middleware[0]
     assert guard.timeout == 15.0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["list", "discover", "call"])
+async def test_remote_mode_unreachable_never_spawns_daemon_and_returns_offline_message(monkeypatch, method):
+    from knowledge_mcp.proxy import REMOTE_OFFLINE_MESSAGE, create_stdio_proxy
+
+    restarts = []
+    probes = []
+
+    def fake_health(**kwargs):
+        probes.append(kwargs)
+        return False
+
+    monkeypatch.setattr("knowledge_mcp.proxy.is_daemon_running", fake_health)
+    monkeypatch.setattr("knowledge_mcp.proxy.start_daemon_process", lambda *a, **kw: restarts.append((a, kw)))
+
+    proxy = create_stdio_proxy("http://100.64.0.10:28765/mcp", remote_mode=True)
+    async with Client(proxy, mode="2026-07-28") as client:
+        if method == "call":
+            result = await client.call_tool("echo", {}, raise_on_error=False)
+            assert result.is_error
+            assert result.content[0].text == REMOTE_OFFLINE_MESSAGE
+        else:
+            with pytest.raises(MCPError) as exc:
+                if method == "list":
+                    await client.list_tools()
+                else:
+                    await client.session.send_discover("2026-07-28")
+            assert REMOTE_OFFLINE_MESSAGE in str(exc.value)
+
+    assert restarts == []
+    assert probes
+    assert all(p.get("base_url") == "http://100.64.0.10:28765" and p.get("timeout") == 1.5 for p in probes)
+
+
+def test_is_daemon_running_supports_base_url_https_wildcard_and_ignores_proxy(monkeypatch):
+    from knowledge_mcp.proxy import is_daemon_running
+
+    calls = []
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(url, timeout=None):
+        calls.append((url, timeout))
+        return FakeResp()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    assert is_daemon_running(base_url="https://main.tailnet.ts.net/mcp/", timeout=1.5) is True
+    assert is_daemon_running(host="0.0.0.0", port=28765, timeout=0.8) is True
+    assert calls == [
+        ("https://main.tailnet.ts.net/health", 1.5),
+        ("http://127.0.0.1:28765/health", 0.8),
+    ]
+
+
+@pytest.mark.anyio
+async def test_proxy_authenticated_wire_with_valid_missing_and_revoked_tokens(tmp_path, monkeypatch):
+    from knowledge_mcp import cli, daemon
+    from knowledge_mcp.config import Settings
+    from knowledge_mcp.indexer import IndexRunSummary
+    from knowledge_mcp.proxy import AUTH_FAILED_MESSAGE, create_stdio_proxy
+    from knowledge_mcp.state import OperationLog
+    from test_server import FakeStore
+
+    settings = Settings(
+        tmp_path / "vault",
+        tmp_path / "runtime",
+        Settings.DEFAULT_QDRANT_URL,
+        "proxy_auth_wire",
+        Settings.DEFAULT_DENSE_MODEL,
+        "test",
+        project_root=tmp_path,
+    )
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=1)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (FakeStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    restarts = []
+    monkeypatch.setattr("knowledge_mcp.proxy.start_daemon_process", lambda *a, **kw: restarts.append((a, kw)))
+
+    application = daemon.create_daemon_application(settings)
+    meta, valid_token = application.auth_store.issue_token("sub-pc-proxy")
+
+    async with serve_http(
+        application.mcp,
+        middleware=daemon.build_daemon_middleware(application, require_auth=True),
+    ) as mcp_url:
+        # Wait until bootstrap completes so knowledge-index-status returns ready
+        with anyio.fail_after(3):
+            while application.runtime_status["state"] in {"starting", "indexing"}:
+                await anyio.sleep(0.01)
+
+        # Even with a broken HTTP_PROXY env var, direct proxy traffic must succeed
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("NO_PROXY", "")
+
+        # 1. Valid Bearer token succeeds on list_tools and call_tool
+        authed_proxy = create_stdio_proxy(mcp_url, token=valid_token, remote_mode=True)
+        async with Client(authed_proxy, mode="2026-07-28") as client:
+            tools = await client.list_tools()
+            assert "knowledge-index-status" in {tool.name for tool in tools}
+            status_result = await client.call_tool("knowledge-index-status", {})
+            assert not status_result.is_error
+            assert status_result.data["collection"] == "proxy_auth_wire"
+
+        # 2. Missing token returns AUTH_FAILED_MESSAGE and never restarts daemon
+        unauthed_proxy = create_stdio_proxy(mcp_url, token=None, remote_mode=False)
+        async with Client(unauthed_proxy, mode="2026-07-28") as client:
+            with pytest.raises(MCPError) as list_exc:
+                await client.list_tools()
+            assert AUTH_FAILED_MESSAGE in str(list_exc.value)
+
+            with pytest.raises(MCPError) as discover_exc:
+                await client.session.send_discover("2026-07-28")
+            assert AUTH_FAILED_MESSAGE in str(discover_exc.value)
+
+            call_res = await client.call_tool("knowledge-index-status", {}, raise_on_error=False)
+            assert call_res.is_error
+            assert call_res.content[0].text == AUTH_FAILED_MESSAGE
+
+        # 3. Revoked token returns AUTH_FAILED_MESSAGE and never restarts daemon
+        assert application.auth_store.revoke_token(meta["id"]) is True
+        revoked_proxy = create_stdio_proxy(mcp_url, token=valid_token, remote_mode=True)
+        async with Client(revoked_proxy, mode="2026-07-28") as client:
+            with pytest.raises(MCPError) as revoked_list_exc:
+                await client.list_tools()
+            assert AUTH_FAILED_MESSAGE in str(revoked_list_exc.value)
+
+            revoked_call = await client.call_tool("knowledge-index-status", {}, raise_on_error=False)
+            assert revoked_call.is_error
+            assert revoked_call.content[0].text == AUTH_FAILED_MESSAGE
+
+    assert restarts == []

@@ -378,3 +378,339 @@ async def test_client_roundtrip_against_real_http_daemon(tmp_path, monkeypatch):
         assert await anyio.to_thread.run_sync(lambda: daemon.is_daemon_running(port=port, host=host)) is True
         proxied_status = await anyio.to_thread.run_sync(lambda: status_via_daemon(host, port))
         assert proxied_status["state"] == "ready"
+
+
+def test_bearer_header_sent_on_find_status_sync_and_401_raises_auth_error(monkeypatch):
+    from knowledge_mcp.daemon_client import EXIT_AUTH_ERROR, DaemonAuthError
+
+    assert EXIT_AUTH_ERROR == 5
+
+    captured_requests = []
+
+    class FakeResponse:
+        def __init__(self, body: dict):
+            self.status = 200
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(req, timeout=None):
+        captured_requests.append((req.get_method(), req.full_url, req.get_header("Authorization"), timeout))
+        if req.full_url.endswith("/health"):
+            return FakeResponse({"status": "ready"})
+        if req.full_url.endswith("/api/find"):
+            return FakeResponse({"result": []})
+        if req.full_url.endswith("/api/status"):
+            return FakeResponse({"state": "ready"})
+        if req.full_url.endswith("/api/sync"):
+            return FakeResponse({"m1": {"status": "completed", "failed": 0}})
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", fake_open)
+
+    find_via_daemon(
+        "127.0.0.1",
+        28765,
+        {"query": "auth test"},
+        token="secret-tok-1",
+        base_url="http://100.64.0.10:28765/mcp/",
+    )
+    status_via_daemon(
+        "127.0.0.1",
+        28765,
+        token="secret-tok-2",
+        base_url="http://100.64.0.10:28765",
+    )
+    sync_via_daemon(
+        "127.0.0.1",
+        28765,
+        token="secret-tok-3",
+        base_url="http://100.64.0.10:28765",
+    )
+
+    api_calls = [(m, u, auth) for m, u, auth, _ in captured_requests if "/api/" in u]
+    assert api_calls == [
+        ("POST", "http://100.64.0.10:28765/api/find", "Bearer secret-tok-1"),
+        ("GET", "http://100.64.0.10:28765/api/status", "Bearer secret-tok-2"),
+        ("POST", "http://100.64.0.10:28765/api/sync", "Bearer secret-tok-3"),
+    ]
+
+    def raise_401(req, timeout=None):
+        if req.full_url.endswith("/health"):
+            return FakeResponse({"status": "ready"})
+        raise urllib.error.HTTPError(
+            url=req.full_url,
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,
+            fp=io.BytesIO(json.dumps({"code": "unauthorized", "error": "Authentication required."}).encode("utf-8")),
+        )
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_401)
+    for call in (
+        lambda: find_via_daemon("127.0.0.1", 28765, {"query": "q"}, token="bad"),
+        lambda: status_via_daemon("127.0.0.1", 28765, token="bad"),
+        lambda: sync_via_daemon("127.0.0.1", 28765, token="bad"),
+    ):
+        with pytest.raises(DaemonAuthError) as exc:
+            call()
+        assert exc.value.exit_code == EXIT_AUTH_ERROR
+        assert exc.value.code == "unauthorized"
+
+
+def test_remote_mode_never_auto_starts_and_raises_remote_unreachable(monkeypatch):
+    health_calls = []
+
+    def fake_health(host, port, *, timeout=1.0, base_url=None):
+        health_calls.append((host, port, timeout, base_url))
+        return None
+
+    started = []
+    monkeypatch.setattr("knowledge_mcp.daemon_client.get_health", fake_health)
+
+    with pytest.raises(DaemonNotRunningError) as find_exc:
+        find_via_daemon(
+            "127.0.0.1",
+            28765,
+            {"query": "remote"},
+            timeout=10.0,
+            auto_start=True,
+            start_daemon=lambda: started.append("find") or 1,
+            base_url="http://100.64.0.10:28765",
+            remote_mode=True,
+        )
+    assert find_exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
+    assert find_exc.value.code == "remote_daemon_unreachable"
+    assert "http://100.64.0.10:28765" in str(find_exc.value)
+
+    with pytest.raises(DaemonNotRunningError) as sync_exc:
+        sync_via_daemon(
+            "127.0.0.1",
+            28765,
+            timeout=10.0,
+            auto_start=True,
+            start_daemon=lambda: started.append("sync") or 2,
+            base_url="http://100.64.0.10:28765",
+            remote_mode=True,
+        )
+    assert sync_exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
+    assert sync_exc.value.code == "remote_daemon_unreachable"
+
+    with pytest.raises(DaemonNotRunningError) as status_exc:
+        status_via_daemon(
+            "127.0.0.1",
+            28765,
+            timeout=10.0,
+            base_url="http://100.64.0.10:28765",
+            remote_mode=True,
+        )
+    assert status_exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
+    assert status_exc.value.code == "remote_daemon_unreachable"
+
+    assert started == []
+    assert all(timeout == 1.5 and base == "http://100.64.0.10:28765" for _, _, timeout, base in health_calls)
+
+    # Also verify _http_json connection error in remote_mode
+    def raise_refused(*args, **kwargs):
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_refused)
+    with pytest.raises(DaemonNotRunningError) as http_exc:
+        _http_json(
+            "GET",
+            "127.0.0.1",
+            28765,
+            "/api/status",
+            timeout=1.0,
+            base_url="http://100.64.0.10:28765",
+            remote_mode=True,
+        )
+    assert http_exc.value.code == "remote_daemon_unreachable"
+    assert "http://100.64.0.10:28765" in str(http_exc.value)
+
+
+def test_login_via_daemon_success_and_error_cases(monkeypatch):
+    from knowledge_mcp.daemon_client import EXIT_AUTH_ERROR, DaemonAuthError, login_via_daemon
+
+    captured = {}
+
+    class FakeResponse:
+        def __init__(self, body: dict):
+            self.status = 200
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def ok_open(req, timeout=None):
+        captured["method"] = req.get_method()
+        captured["url"] = req.full_url
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return FakeResponse({
+            "token": "kmcp_tok_abc123",
+            "token_id": "tok-1",
+            "label": "laptop",
+            "created_at": "2026-12-17T00:00:00Z",
+        })
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", ok_open)
+    result = login_via_daemon("http://100.64.0.10:28765/mcp/", password="pw", label="laptop", timeout=7.5)
+    assert result["token"] == "kmcp_tok_abc123"
+    assert result["token_id"] == "tok-1"
+    assert captured == {
+        "method": "POST",
+        "url": "http://100.64.0.10:28765/api/auth/login",
+        "body": {"password": "pw", "mode": "token", "label": "laptop"},
+        "timeout": 7.5,
+    }
+
+    # 401 -> DaemonAuthError
+    def raise_401(req, timeout=None):
+        raise urllib.error.HTTPError(
+            url=req.full_url,
+            code=401,
+            msg="Unauthorized",
+            hdrs=None,
+            fp=io.BytesIO(json.dumps({"code": "invalid_credentials", "error": "Invalid password."}).encode("utf-8")),
+        )
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_401)
+    with pytest.raises(DaemonAuthError) as auth_exc:
+        login_via_daemon("http://100.64.0.10:28765", password="wrong", label="laptop")
+    assert auth_exc.value.exit_code == EXIT_AUTH_ERROR
+    assert auth_exc.value.code == "invalid_credentials"
+
+    # 429 -> DaemonApiError(code="rate_limited")
+    def raise_429(req, timeout=None):
+        raise urllib.error.HTTPError(
+            url=req.full_url,
+            code=429,
+            msg="Too Many Requests",
+            hdrs=None,
+            fp=io.BytesIO(json.dumps({"code": "rate_limited", "error": "Too many failed attempts."}).encode("utf-8")),
+        )
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_429)
+    with pytest.raises(DaemonApiError) as rate_exc:
+        login_via_daemon("http://100.64.0.10:28765", password="wrong", label="laptop")
+    assert rate_exc.value.exit_code == EXIT_ERROR
+    assert rate_exc.value.code == "rate_limited"
+
+    # Unreachable -> DaemonNotRunningError
+    def raise_unreachable(req, timeout=None):
+        raise urllib.error.URLError(ConnectionRefusedError("offline"))
+
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", raise_unreachable)
+    with pytest.raises(DaemonNotRunningError) as offline_exc:
+        login_via_daemon("http://100.64.0.10:28765", password="pw", label="laptop")
+    assert offline_exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
+    assert offline_exc.value.code == "remote_daemon_unreachable"
+
+    # Malformed response missing token/token_id -> DaemonApiError
+    monkeypatch.setattr("knowledge_mcp.daemon_client._LOCAL_OPENER.open", lambda req, timeout=None: FakeResponse({"token": ""}))
+    with pytest.raises(DaemonApiError) as bad_exc:
+        login_via_daemon("http://100.64.0.10:28765", password="pw", label="laptop")
+    assert bad_exc.value.code == "invalid_response"
+
+    # Invalid URL rejected
+    with pytest.raises(ValueError):
+        login_via_daemon("ftp://invalid-scheme", password="pw", label="laptop")
+
+
+@pytest.mark.anyio
+async def test_client_login_and_authenticated_roundtrip_against_real_daemon(tmp_path, monkeypatch):
+    from knowledge_mcp.daemon_client import EXIT_AUTH_ERROR, DaemonAuthError, login_via_daemon
+
+    settings = Settings(
+        tmp_path / "vault",
+        tmp_path / "runtime",
+        Settings.DEFAULT_QDRANT_URL,
+        "auth_wire",
+        Settings.DEFAULT_DENSE_MODEL,
+        "test",
+        project_root=tmp_path,
+    )
+
+    class Indexer:
+        async def sync(self, **kwargs):
+            return IndexRunSummary(unchanged=2)
+
+    monkeypatch.setattr(cli, "ensure_qdrant", lambda _: None)
+    monkeypatch.setattr(
+        cli,
+        "_dependencies",
+        lambda selected: (FakeStore(), OperationLog(selected.runtime_dir), {selected.dense_model: Indexer()}),
+    )
+
+    application = daemon.create_daemon_application(settings)
+    application.auth_store.set_password("wire-secret-pass-42")
+
+    async with serve_http(
+        application.mcp,
+        middleware=daemon.build_daemon_middleware(application, require_auth=True),
+    ) as mcp_url:
+        base_url = mcp_url.removesuffix("/mcp")
+
+        # Unauthenticated status fails with 401 DaemonAuthError
+        with pytest.raises(DaemonAuthError) as unauth_exc:
+            await anyio.to_thread.run_sync(
+                lambda: status_via_daemon("127.0.0.1", 1, base_url=base_url, remote_mode=True)
+            )
+        assert unauth_exc.value.exit_code == EXIT_AUTH_ERROR
+
+        # Login issues token over real HTTP
+        login_res = await anyio.to_thread.run_sync(
+            lambda: login_via_daemon(base_url, password="wire-secret-pass-42", label="sub-pc")
+        )
+        token = login_res["token"]
+        token_id = login_res["token_id"]
+        assert token and token_id
+
+        # Authenticated find/status/sync succeed using base_url + token + remote_mode
+        found = await anyio.to_thread.run_sync(
+            lambda: find_via_daemon(
+                "127.0.0.1",
+                1,
+                {"query": "인증 검색"},
+                token=token,
+                base_url=base_url,
+                remote_mode=True,
+                wait=True,
+                wait_timeout=5.0,
+                poll_interval=0.01,
+            )
+        )
+        assert found["result"][0]["source_path"] == "note.md"
+
+        status = await anyio.to_thread.run_sync(
+            lambda: status_via_daemon("127.0.0.1", 1, token=token, base_url=base_url, remote_mode=True)
+        )
+        assert status["state"] == "ready"
+        assert status["collection"] == "auth_wire"
+
+        synced = await anyio.to_thread.run_sync(
+            lambda: sync_via_daemon("127.0.0.1", 1, token=token, base_url=base_url, remote_mode=True)
+        )
+        assert synced[settings.dense_model]["unchanged"] == 2
+
+        # Revoking token causes 401 DaemonAuthError
+        assert application.auth_store.revoke_token(token_id) is True
+        with pytest.raises(DaemonAuthError) as revoked_exc:
+            await anyio.to_thread.run_sync(
+                lambda: status_via_daemon("127.0.0.1", 1, token=token, base_url=base_url, remote_mode=True)
+            )
+        assert revoked_exc.value.exit_code == EXIT_AUTH_ERROR

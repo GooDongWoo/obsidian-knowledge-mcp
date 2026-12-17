@@ -10,12 +10,15 @@ from typing import Any, Callable, TextIO
 import urllib.error
 import urllib.request
 
+from .config import normalize_daemon_base_url, resolve_local_connect_host
+
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_DAEMON_NOT_RUNNING = 2
 EXIT_DAEMON_NOT_READY = 3
 EXIT_TIMEOUT = 4
+EXIT_AUTH_ERROR = 5
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -46,6 +49,23 @@ class DaemonApiError(DaemonClientError):
     exit_code = EXIT_ERROR
 
 
+class DaemonAuthError(DaemonClientError):
+    exit_code = EXIT_AUTH_ERROR
+
+
+def _resolve_base_url(host: str, port: int, base_url: str | None = None) -> str:
+    if base_url:
+        return normalize_daemon_base_url(base_url)
+    return f"http://{resolve_local_connect_host(host)}:{port}"
+
+
+def _remote_unreachable_error(resolved_base: str) -> DaemonNotRunningError:
+    return DaemonNotRunningError(
+        f"Remote daemon at {resolved_base} is unreachable. Check Main PC power/daemon and Tailscale/LAN connectivity.",
+        code="remote_daemon_unreachable",
+    )
+
+
 def configure_console_utf8() -> None:
     """Prevent CP949/Windows console encoding errors when printing Korean text."""
     for stream in (sys.stdout, sys.stderr):
@@ -71,9 +91,16 @@ def _is_timeout_error(exc: BaseException) -> bool:
     return False
 
 
-def get_health(host: str, port: int, *, timeout: float = 1.0) -> dict[str, Any] | None:
+def get_health(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 1.0,
+    base_url: str | None = None,
+) -> dict[str, Any] | None:
     """Return parsed /health JSON payload when reachable, or None when unreachable."""
-    req = urllib.request.Request(f"http://{host}:{port}/health", method="GET")
+    resolved_base = _resolve_base_url(host, port, base_url)
+    req = urllib.request.Request(f"{resolved_base}/health", method="GET")
     try:
         with _LOCAL_OPENER.open(req, timeout=timeout) as response:
             if response.status != 200:
@@ -93,14 +120,21 @@ def _http_json(
     payload: dict[str, Any] | None = None,
     timeout: float,
     timeout_message: str | None = None,
+    token: str | None = None,
+    base_url: str | None = None,
+    remote_mode: bool = False,
 ) -> dict[str, Any]:
+    resolved_base = _resolve_base_url(host, port, base_url)
     data: bytes | None = None
     headers: dict[str, str] = {"Accept": "application/json"}
+    clean_token = token.strip() if isinstance(token, str) else ""
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
 
-    req = urllib.request.Request(f"http://{host}:{port}{path}", data=data, headers=headers, method=method)
+    req = urllib.request.Request(f"{resolved_base}{path}", data=data, headers=headers, method=method)
     try:
         with _LOCAL_OPENER.open(req, timeout=timeout) as response:
             raw = response.read().decode("utf-8")
@@ -118,6 +152,17 @@ def _http_json(
                 body_error = err_body.get("error")
         except Exception:
             pass
+        if exc.code == 401:
+            raise DaemonAuthError(
+                body_error
+                or "Authentication failed (401). Run 'knowledge-mcp login <url>' or check KNOWLEDGE_API_TOKEN.",
+                code=body_code or "unauthorized",
+            ) from None
+        if exc.code == 429:
+            raise DaemonApiError(
+                body_error or "Too many requests (429). Retry later.",
+                code=body_code or "rate_limited",
+            ) from None
         message = body_error or f"Daemon returned HTTP {exc.code}."
         if exc.code == 503:
             raise DaemonNotReadyError(message, code=body_code) from None
@@ -126,8 +171,10 @@ def _http_json(
         if _is_timeout_error(exc):
             raise DaemonTimeoutError(timeout_message or f"Request timed out after {timeout}s.", code="timeout") from None
         if isinstance(exc, urllib.error.URLError) or isinstance(exc, OSError):
+            if remote_mode:
+                raise _remote_unreachable_error(resolved_base) from None
             raise DaemonNotRunningError(
-                f"Daemon is not running on http://{host}:{port}. Run 'knowledge-mcp daemon start' first.",
+                f"Daemon is not running on {resolved_base}. Run 'knowledge-mcp daemon start' first.",
                 code="daemon_not_running",
             ) from None
         if isinstance(exc, DaemonClientError):
@@ -151,33 +198,44 @@ def _ensure_ready(
     start_daemon: Callable[[], int] | None,
     stderr: TextIO | None,
     poll_interval: float,
+    base_url: str | None = None,
+    remote_mode: bool = False,
+    health_timeout: float = 1.0,
 ) -> None:
-    health = get_health(host, port)
+    resolved_base = _resolve_base_url(host, port, base_url)
+    if remote_mode:
+        auto_start = False
+
+    health = get_health(host, port, timeout=health_timeout, base_url=base_url)
     if health is None:
+        if remote_mode:
+            raise _remote_unreachable_error(resolved_base)
         if not auto_start:
             raise DaemonNotRunningError(
-                f"Daemon is not running on http://{host}:{port}. Run 'knowledge-mcp daemon start' or omit --no-auto-start.",
+                f"Daemon is not running on {resolved_base}. Run 'knowledge-mcp daemon start' or omit --no-auto-start.",
                 code="daemon_not_running",
             )
         if start_daemon is None:
             raise DaemonNotRunningError(
-                f"Daemon is not running on http://{host}:{port} and no launcher was configured.",
+                f"Daemon is not running on {resolved_base} and no launcher was configured.",
                 code="daemon_not_running",
             )
         _emit(stderr, "Daemon is not running; starting...")
         start_daemon()
-        health = get_health(host, port)
+        health = get_health(host, port, timeout=health_timeout, base_url=base_url)
 
     last_reported: str | None = None
     while True:
         if health is None:
+            if remote_mode:
+                raise _remote_unreachable_error(resolved_base)
             if time.monotonic() >= deadline:
                 raise DaemonTimeoutError(
-                    f"Timed out waiting for daemon listener on http://{host}:{port}.",
+                    f"Timed out waiting for daemon listener on {resolved_base}.",
                     code="wait_timeout",
                 )
             time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
-            health = get_health(host, port)
+            health = get_health(host, port, timeout=health_timeout, base_url=base_url)
             continue
 
         state = str(health.get("status", "unknown"))
@@ -198,7 +256,7 @@ def _ensure_ready(
                 code="wait_timeout",
             )
         time.sleep(min(poll_interval, remaining))
-        health = get_health(host, port)
+        health = get_health(host, port, timeout=health_timeout, base_url=base_url)
 
 
 def find_via_daemon(
@@ -213,9 +271,15 @@ def find_via_daemon(
     start_daemon: Callable[[], int] | None = None,
     stderr: TextIO | None = None,
     poll_interval: float = 0.5,
+    token: str | None = None,
+    base_url: str | None = None,
+    remote_mode: bool = False,
 ) -> dict[str, Any]:
     timeout = validate_positive_timeout(timeout, "--timeout")
     wait_timeout = validate_positive_timeout(wait_timeout, "--wait-timeout")
+    normalized_base = normalize_daemon_base_url(base_url) if base_url else None
+    effective_auto_start = False if remote_mode else auto_start
+    health_timeout = min(1.5, timeout) if remote_mode else min(1.0, timeout)
     deadline = time.monotonic() + wait_timeout
 
     while True:
@@ -223,31 +287,66 @@ def find_via_daemon(
             host,
             port,
             wait_states=frozenset({"starting", "indexing"}),
-            auto_start=auto_start,
+            auto_start=effective_auto_start,
             wait=wait,
             deadline=deadline,
             start_daemon=start_daemon,
             stderr=stderr,
             poll_interval=poll_interval,
+            base_url=normalized_base,
+            remote_mode=remote_mode,
+            health_timeout=health_timeout,
         )
         try:
-            return _http_json("POST", host, port, "/api/find", payload=payload, timeout=timeout)
+            return _http_json(
+                "POST",
+                host,
+                port,
+                "/api/find",
+                payload=payload,
+                timeout=timeout,
+                token=token,
+                base_url=normalized_base,
+                remote_mode=remote_mode,
+            )
         except DaemonNotReadyError as exc:
             if exc.code in {"daemon_starting", "daemon_indexing"} and wait and time.monotonic() < deadline:
-                auto_start = False
+                effective_auto_start = False
                 time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
                 continue
             raise
 
 
-def status_via_daemon(host: str, port: int, *, timeout: float = 5.0) -> dict[str, Any]:
+def status_via_daemon(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 5.0,
+    token: str | None = None,
+    base_url: str | None = None,
+    remote_mode: bool = False,
+) -> dict[str, Any]:
     timeout = validate_positive_timeout(timeout, "--timeout")
-    if get_health(host, port, timeout=min(1.0, timeout)) is None:
+    normalized_base = normalize_daemon_base_url(base_url) if base_url else None
+    resolved_base = _resolve_base_url(host, port, normalized_base)
+    health_timeout = min(1.5, timeout) if remote_mode else min(1.0, timeout)
+    if get_health(host, port, timeout=health_timeout, base_url=normalized_base) is None:
+        if remote_mode:
+            raise _remote_unreachable_error(resolved_base)
         raise DaemonNotRunningError(
-            f"Daemon is not running on http://{host}:{port}. Run 'knowledge-mcp daemon start' first.",
+            f"Daemon is not running on {resolved_base}. Run 'knowledge-mcp daemon start' first.",
             code="daemon_not_running",
         )
-    return _http_json("GET", host, port, "/api/status", timeout=timeout)
+    return _http_json(
+        "GET",
+        host,
+        port,
+        "/api/status",
+        timeout=timeout,
+        token=token,
+        base_url=normalized_base,
+        remote_mode=remote_mode,
+    )
 
 
 def sync_via_daemon(
@@ -263,21 +362,30 @@ def sync_via_daemon(
     start_daemon: Callable[[], int] | None = None,
     stderr: TextIO | None = None,
     poll_interval: float = 0.5,
+    token: str | None = None,
+    base_url: str | None = None,
+    remote_mode: bool = False,
 ) -> dict[str, Any]:
     timeout = validate_positive_timeout(timeout, "--timeout")
     wait_timeout = validate_positive_timeout(wait_timeout, "--wait-timeout")
+    normalized_base = normalize_daemon_base_url(base_url) if base_url else None
+    effective_auto_start = False if remote_mode else auto_start
+    health_timeout = min(1.5, timeout) if remote_mode else min(1.0, timeout)
     deadline = time.monotonic() + wait_timeout
 
     _ensure_ready(
         host,
         port,
         wait_states=frozenset({"starting"}),
-        auto_start=auto_start,
+        auto_start=effective_auto_start,
         wait=wait,
         deadline=deadline,
         start_daemon=start_daemon,
         stderr=stderr,
         poll_interval=poll_interval,
+        base_url=normalized_base,
+        remote_mode=remote_mode,
+        health_timeout=health_timeout,
     )
     return _http_json(
         "POST",
@@ -290,7 +398,36 @@ def sync_via_daemon(
             f"Sync request timed out after {timeout}s. Do not automatically resend sync; "
             "inspect 'knowledge-mcp status' to check progress."
         ),
+        token=token,
+        base_url=normalized_base,
+        remote_mode=remote_mode,
     )
+
+
+def login_via_daemon(
+    base_url: str,
+    *,
+    password: str,
+    label: str,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    timeout = validate_positive_timeout(timeout, "--timeout")
+    resolved_base = normalize_daemon_base_url(base_url)
+    response = _http_json(
+        "POST",
+        "",
+        0,
+        "/api/auth/login",
+        payload={"password": password, "mode": "token", "label": label},
+        timeout=timeout,
+        base_url=resolved_base,
+        remote_mode=True,
+    )
+    token = response.get("token")
+    token_id = response.get("token_id")
+    if not isinstance(token, str) or not token.strip() or not isinstance(token_id, str) or not token_id.strip():
+        raise DaemonApiError("Daemon login response is missing required token fields.", code="invalid_response")
+    return response
 
 
 def _effective_sync_status(summary: dict[str, Any]) -> str:
