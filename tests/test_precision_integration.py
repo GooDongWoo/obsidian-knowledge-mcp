@@ -129,6 +129,7 @@ async def test_live_and_cached_status_track_precision_without_loading(settings, 
     assert old["embedding_effective_dtype"] is None
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_dtype_transition_reembeds_all_sources_then_restart_is_unchanged(settings):
     from test_indexer import WordTokenizer

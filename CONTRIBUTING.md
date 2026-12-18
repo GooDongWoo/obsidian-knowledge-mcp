@@ -59,11 +59,11 @@ Thank you for your interest in contributing to **Obsidian Knowledge MCP**! This 
 Run the full offline unit test suite (no live Qdrant server or Hugging Face model downloads required):
 
 ```bash
-pytest -q --ignore=tests/test_qdrant_integration.py
+pytest -q -m "not qdrant"
 ```
 
 ### Opt-In Integration & Model Tests
-- `tests/test_qdrant_integration.py` tests live Qdrant operations and expects a local Qdrant binary or `KNOWLEDGE_TEST_QDRANT_URL` on loopback.
+- Tests marked `@pytest.mark.qdrant` (`tests/test_qdrant_integration.py` and live-Qdrant cases in `tests/test_indexer.py` and `tests/test_precision_integration.py`) require a local Qdrant server or `KNOWLEDGE_TEST_QDRANT_URL` on loopback. Run them with `pytest -q -m qdrant` (or run `pytest -q` for the full suite with Qdrant running).
 - Tests marked `@pytest.mark.real_models` are skipped unless `KNOWLEDGE_RUN_REAL_MODELS=1` is explicitly set.
 
 ---
