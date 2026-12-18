@@ -191,7 +191,7 @@ run_daemon(settings, port={port})
                     client.call_tool("knowledge-index-sync", {}))
                 assert result.data[Settings.DEFAULT_DENSE_MODEL]["unchanged"] == 1
                 assert second.data[Settings.DEFAULT_DENSE_MODEL]["unchanged"] == 1
-                assert not (await client.call_tool("qdrant-find", {"query": "한글"})).is_error
+                assert not (await client.call_tool("qdrant-find", {"query": "sample query"})).is_error
                 assert (await client.call_tool("knowledge-index-status", {})).data["collection"] == "daemon-wire"
             assert (tmp_path / "dependencies").read_text().splitlines() == ["once"]
             assert (tmp_path / "warmups").read_text().splitlines() == ["once"]
@@ -221,11 +221,11 @@ async def test_real_http_search_contract_and_protocol_metadata(application, mode
             assert schema["properties"]["include_private"]["default"] is False
             assert schema["properties"]["limit"]["default"] == 8
             assert schema["properties"]["rerank"]["default"] is True
-            result = await client.call_tool("qdrant-find", {"query": "프로젝트 알파"})
+            result = await client.call_tool("qdrant-find", {"query": "Project Alpha"})
             data = result.data
             if isinstance(data, dict):
                 data = data["result"]
-            assert data[0]["document"] == "본문"
+            assert data[0]["document"] == "Sample body"
             assert json.loads(result.content[0].text) == data[0]
             assert data[0]["source_path"] == "note.md"
             assert (data[0]["start_line"], data[0]["end_line"], data[0]["score"]) == (3, 5, 0.9)
@@ -260,13 +260,13 @@ async def test_empty_result_and_validation_error_keep_tool_contract(application)
     application.store = EmptyStore()
     async with serve_http(application.mcp) as url:
         async with Client(url) as client:
-            empty = await client.call_tool("qdrant-find", {"query": "없음"})
+            empty = await client.call_tool("qdrant-find", {"query": "missing"})
             assert not empty.is_error
             assert empty.data in ([], {"result": []})
             assert empty.content == []
             # Modern argument validation is a protocol error, not isError content.
             with pytest.raises(MCPError) as invalid:
-                await client.call_tool("qdrant-find", {"query": "검색", "limit": 0})
+                await client.call_tool("qdrant-find", {"query": "search", "limit": 0})
             assert invalid.value.code == -32602
 
 
@@ -320,6 +320,7 @@ async def test_actual_stdio_proxy_discovery_search_and_eof(application, mode):
                 assert (client.protocol_version == "2026-07-28") is (mode == "auto")
                 tools = await client.list_tools()
                 assert {t.name for t in tools} == {"qdrant-find", "knowledge-index-status"}
+                # Intentional UTF-8 non-ASCII round-trip regression test over stdio/HTTP MCP transport.
                 result = await client.call_tool("qdrant-find", {"query": "한글"})
                 assert not result.is_error
 
@@ -388,7 +389,7 @@ async def test_stdio_proxy_session_failure_shares_restart_and_recovers(applicati
                     assert len(await client.list_tools()) == 2
                     if mode == "auto":
                         assert "capabilities" in await client.session.send_discover("2026-07-28")
-                    assert not (await client.call_tool("qdrant-find", {"query": "한글"})).is_error
+                    assert not (await client.call_tool("qdrant-find", {"query": "recovered"})).is_error
                     assert restarts.read_text().splitlines() == ["restart"]
     finally:
         offline.unlink(missing_ok=True)

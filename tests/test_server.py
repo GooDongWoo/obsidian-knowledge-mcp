@@ -11,11 +11,11 @@ class FakeStore:
 
     async def hybrid_search(self, request):
         return [SearchResult(
-            point_id="p1", document="본문", source_path="note.md",
+            point_id="p1", document="Sample body", source_path="note.md",
             document_type="other", file_type="md", security_level="public",
-            created_at="2025-01-01T00:00:00+09:00",
-            modified_at="2025-01-02T00:00:00+09:00", score=0.9,
-            start_line=3, end_line=5, embedding_text="internal title\n본문",
+            created_at="2025-01-01T00:00:00Z",
+            modified_at="2025-01-02T00:00:00Z", score=0.9,
+            start_line=3, end_line=5, embedding_text="internal title\nSample body",
         )]
 
 
@@ -30,17 +30,17 @@ async def test_find_tool_returns_source_location_and_logs_only_metrics(settings)
     from knowledge_mcp.server import create_application
 
     application = create_application(settings, FakeStore(), OperationLog(settings.runtime_dir))
-    result = await application.find(query="알파")
+    result = await application.find(query="alpha")
     assert result[0]["source_path"] == "note.md"
     assert result[0]["start_line"] == 3
-    assert result[0]["document"] == "본문"
+    assert result[0]["document"] == "Sample body"
     assert "embedding_text" not in result[0]
     db_text = application.operation_log.database_text_for_test()
-    assert "알파" not in db_text
+    assert "alpha" not in db_text
     assert "codex" not in db_text
     assert "note.md" not in db_text
     assert "internal title" not in db_text
-    assert "본문" not in db_text
+    assert "Sample body" not in db_text
     with sqlite3.connect(settings.runtime_dir / "state.sqlite3") as connection:
         assert connection.execute("SELECT result_count, rerank_requested, rerank_applied FROM queries").fetchall() == [(1, 1, 0)]
 
@@ -93,7 +93,7 @@ async def test_find_exposes_model_and_rerank_options(settings):
 
     store = RecordingStore()
     application = create_application(settings, store, OperationLog(settings.runtime_dir))
-    await application.find(query="검색", embedding_model="sentence-transformers/all-MiniLM-L6-v2", rerank=True)
+    await application.find(query="search", embedding_model="sentence-transformers/all-MiniLM-L6-v2", rerank=True)
     assert store.request.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
     assert store.request.rerank is True
     tool = next(tool for tool in await application.mcp.list_tools() if tool.name == "qdrant-find")
@@ -143,7 +143,7 @@ async def test_default_model_follows_settings(settings):
 
     store = RecordingStore()
     application = create_application(settings, store, OperationLog(settings.runtime_dir))
-    await application.find(query="검색")
+    await application.find(query="search")
     assert store.request.embedding_model == "BAAI/bge-m3"
 
 
@@ -246,25 +246,25 @@ async def test_find_tool_exposes_code_blocks_and_related_links_without_logging_t
             return [
                 SearchResult(
                     point_id="p1",
-                    document="본문 내용",
+                    document="Body content",
                     source_path="note.md",
                     document_type="other",
                     file_type="md",
                     security_level="public",
-                    created_at="2025-01-01T00:00:00+09:00",
-                    modified_at="2025-01-02T00:00:00+09:00",
+                    created_at="2025-01-01T00:00:00Z",
+                    modified_at="2025-01-02T00:00:00Z",
                     score=0.9,
                     start_line=3,
                     end_line=5,
                     code_blocks=["L10-L14 (python)"],
                     related_links_lines="L20-L26",
-                    embedding_text="internal title\n본문 내용",
+                    embedding_text="internal title\nBody content",
                 )
             ]
 
     application = create_application(settings, PointerStore(), OperationLog(settings.runtime_dir))
     async with Client(application.mcp) as client:
-        tool_result = await client.call_tool("qdrant-find", {"query": "포인터 검색"})
+        tool_result = await client.call_tool("qdrant-find", {"query": "pointer search"})
 
     text_payload = json.loads(tool_result.content[0].text)
     structured = tool_result.data["result"] if isinstance(tool_result.data, dict) else tool_result.data
@@ -275,7 +275,7 @@ async def test_find_tool_exposes_code_blocks_and_related_links_without_logging_t
     assert "embedding_text" not in text_payload
 
     db_text = application.operation_log.database_text_for_test()
-    for sensitive in ("포인터 검색", "note.md", "본문 내용", "L10-L14 (python)", "L20-L26", "internal title"):
+    for sensitive in ("pointer search", "note.md", "Body content", "L10-L14 (python)", "L20-L26", "internal title"):
         assert sensitive not in db_text
 
 
@@ -304,27 +304,27 @@ async def test_find_uses_configured_default_limit_and_enforces_max_limit(tmp_pat
     store = RecordingStore()
     application = create_application(settings, store, OperationLog(settings.runtime_dir))
 
-    await application.find(query="검색")
+    await application.find(query="search")
     assert store.request.limit == 3
 
-    await application.find(query="검색", limit=25)
+    await application.find(query="search", limit=25)
     assert store.request.limit == 25
 
     with pytest.raises(ValidationError):
-        await application.find(query="검색", limit=31)
+        await application.find(query="search", limit=31)
 
     async with Client(application.mcp) as client:
-        await client.call_tool("qdrant-find", {"query": "검색"})
+        await client.call_tool("qdrant-find", {"query": "search"})
         assert store.request.limit == 3
 
-        await client.call_tool("qdrant-find", {"query": "검색", "limit": None})
+        await client.call_tool("qdrant-find", {"query": "search", "limit": None})
         assert store.request.limit == 3
 
-        await client.call_tool("qdrant-find", {"query": "검색", "limit": 25})
+        await client.call_tool("qdrant-find", {"query": "search", "limit": 25})
         assert store.request.limit == 25
 
         with pytest.raises(MCPError) as exc:
-            await client.call_tool("qdrant-find", {"query": "검색", "limit": 31})
+            await client.call_tool("qdrant-find", {"query": "search", "limit": 31})
         assert exc.value.code == -32602
 
 

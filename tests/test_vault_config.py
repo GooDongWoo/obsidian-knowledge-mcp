@@ -112,7 +112,7 @@ def test_config_dataclasses_are_frozen_with_slots():
     from knowledge_mcp.vault_config import TypeRule, VaultConfig
 
     cfg = VaultConfig.default()
-    type_rule = TypeRule(name="diary", paths=("10_Daily/**",))
+    type_rule = TypeRule(name="diary", paths=("Daily/**",))
     for obj in (
         cfg,
         cfg.discovery,
@@ -170,27 +170,27 @@ def test_types_rules_order_gitwildmatch_and_validation(tmp_path):
         "  rules:\n"
         "    private_diary:\n"
         "      paths:\n"
-        "        - '10_Daily/private/**'\n"
+        "        - 'Daily/private/**'\n"
         "    diary:\n"
         "      paths:\n"
-        "        - '10_Daily/**'\n"
-        "        - '!10_Daily/templates/**'\n",
+        "        - 'Daily/**'\n"
+        "        - '!Daily/templates/**'\n",
         encoding="utf-8",
     )
     cfg = load_vault_config(tmp_path)
     assert [r.name for r in cfg.types.rules] == ["private_diary", "diary"]
-    assert cfg.types.classify("10_Daily/private/2026.md") == ("private_diary", "path_rule")
-    assert cfg.types.classify("10_Daily/2026.md") == ("diary", "path_rule")
-    assert cfg.types.classify("10_Daily/templates/t.md") == ("note", "fallback")
-    assert cfg.types.classify("40_Resources/topic.md") == ("note", "fallback")
+    assert cfg.types.classify("Daily/private/2026.md") == ("private_diary", "path_rule")
+    assert cfg.types.classify("Daily/2026.md") == ("diary", "path_rule")
+    assert cfg.types.classify("Daily/templates/t.md") == ("note", "fallback")
+    assert cfg.types.classify("Resources/topic.md") == ("note", "fallback")
 
     for bad_yaml in (
         "types:\n  default: ''\n",
         "types:\n  rules:\n    diary:\n",
         "types:\n  rules:\n    diary: {}\n",
         "types:\n  rules:\n    diary:\n      paths: []\n",
-        "types:\n  rules:\n    diary:\n      paths: '10_Daily/**'\n",
-        "types:\n  rules:\n    diary:\n      path:\n        - '10_Daily/**'\n",
+        "types:\n  rules:\n    diary:\n      paths: 'Daily/**'\n",
+        "types:\n  rules:\n    diary:\n      path:\n        - 'Daily/**'\n",
         "types:\n  rules:\n    '':\n      paths: ['*']\n",
         "types:\n  rules:\n    on:\n      paths: ['*']\n",
     ):
@@ -237,39 +237,39 @@ def test_related_sections_normalization_variation_selector_and_patterns():
     from knowledge_mcp.vault_config import RelatedSectionsConfig
 
     neutral = RelatedSectionsConfig()
-    assert neutral.is_related_heading("연결된 지식") is False
+    assert neutral.is_related_heading("Related Links") is False
     assert neutral.is_related_heading("Links") is False
 
     cfg = RelatedSectionsConfig(
-        headings=("연결된 지식", "시작 위치 및 관련 문서", "관련 문서"),
+        headings=("Related Links", "Quick Start & Related Notes", "Related Notes"),
         strip_leading_numbers=True,
         strip_leading_prefixes=("🔗", "🧭", "📚", "🗓", "⚙️"),
         strip_trailing_suffixes=("(Links)", "(Quick Links)"),
         heading_patterns=(r"^See\s+Also$", r"^🔗"),
     )
 
-    assert cfg.normalize_heading("7. 🔗 연결된 지식 (Links)") == "연결된 지식"
-    assert cfg.normalize_heading("🧭 시작 위치 및 관련 문서 (Quick Links)") == "시작 위치 및 관련 문서"
-    assert cfg.normalize_heading("3.1 📚 관련 문서") == "관련 문서"
-    assert cfg.normalize_heading("1. 2. 🔗🧭 연결된 지식 (LINKS) (Quick Links)") == "연결된 지식"
-    assert cfg.normalize_heading("🗓\ufe0f 관련 문서") == "관련 문서"
-    assert cfg.normalize_heading("⚙ 관련 문서") == "관련 문서"
-    assert cfg.normalize_heading("관련 문서(links)") == "관련 문서"
+    assert cfg.normalize_heading("7. 🔗 Related Links (Links)") == "Related Links"
+    assert cfg.normalize_heading("🧭 Quick Start & Related Notes (Quick Links)") == "Quick Start & Related Notes"
+    assert cfg.normalize_heading("3.1 📚 Related Notes") == "Related Notes"
+    assert cfg.normalize_heading("1. 2. 🔗🧭 Related Links (LINKS) (Quick Links)") == "Related Links"
+    assert cfg.normalize_heading("🗓\ufe0f Related Notes") == "Related Notes"
+    assert cfg.normalize_heading("⚙ Related Notes") == "Related Notes"
+    assert cfg.normalize_heading("Related Notes(links)") == "Related Notes"
 
-    assert cfg.is_related_heading("7. 🔗 연결된 지식 (Links)") is True
-    assert cfg.is_related_heading("5. 🔗 내 경험 연결 & 흔한 오해") is False
-    assert cfg.is_related_heading("🔗 아무 헤딩") is True
+    assert cfg.is_related_heading("7. 🔗 Related Links (Links)") is True
+    assert cfg.is_related_heading("5. 🔗 Personal Experience & Common Pitfalls") is False
+    assert cfg.is_related_heading("🔗 Any Heading") is True
     assert cfg.is_related_heading("See Also") is True
 
     cfg_no_raw_emoji_pattern = RelatedSectionsConfig(
-        headings=("연결된 지식", "관련 문서"),
+        headings=("Related Links", "Related Notes"),
         strip_leading_numbers=True,
         strip_leading_prefixes=("🔗", "🗓️"),
         strip_trailing_suffixes=("(Links)",),
         heading_patterns=(r"^See\s+Also$",),
     )
-    assert cfg_no_raw_emoji_pattern.normalize_heading("🗓 관련 문서") == "관련 문서"
-    assert cfg_no_raw_emoji_pattern.is_related_heading("🗓 관련 문서") is True
+    assert cfg_no_raw_emoji_pattern.normalize_heading("🗓 Related Notes") == "Related Notes"
+    assert cfg_no_raw_emoji_pattern.is_related_heading("🗓 Related Notes") is True
 
     no_num_strip = RelatedSectionsConfig(headings=("Links",), strip_leading_numbers=False)
     assert no_num_strip.normalize_heading("1. Links") == "1. Links"

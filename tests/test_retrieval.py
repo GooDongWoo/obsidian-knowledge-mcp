@@ -225,10 +225,10 @@ def test_search_result_score_must_be_finite():
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(("texts", "expected"), [
-    (("제목 A\n헤딩\na", "제목 B\nb"), [("q", "제목 A\n헤딩\na"), ("q", "제목 B\nb")]),
-    (("제목 A\n헤딩\na", None), [("q", "a"), ("q", "b")]),
+    (("Title A\nHeading\na", "Title B\nb"), [("q", "Title A\nHeading\na"), ("q", "Title B\nb")]),
+    (("Title A\nHeading\na", None), [("q", "a"), ("q", "b")]),
     ((None, None), [("q", "a"), ("q", "b")]),
-    (("제목 A\n헤딩\na", " \t\n"), [("q", "a"), ("q", "b")]),
+    (("Title A\nHeading\na", " \t\n"), [("q", "a"), ("q", "b")]),
 ])
 async def test_reranker_document_format(monkeypatch, texts, expected):
     from knowledge_mcp.reranker import LocalReranker

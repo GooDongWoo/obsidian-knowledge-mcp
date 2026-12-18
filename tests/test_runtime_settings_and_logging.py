@@ -178,7 +178,7 @@ def test_query_logger_off_creates_no_file_and_tail_is_empty(tmp_path: Path) -> N
             token_id="tok-1",
             transport="http",
             query="hello world",
-            filters={"folder": "10_Daily"},
+            filters={"folder": "Daily"},
             limit=5,
             rerank_requested=False,
             rerank_applied=False,
@@ -197,7 +197,7 @@ def test_query_logger_on_writes_redacted_jsonl_tail_and_toggle_off(tmp_path: Pat
     store = RuntimeSettingsStore(runtime_dir)
     logger = OptInQueryLogger(runtime_dir, store)
     caller_filters = {
-        "folder": "20_Projects",
+        "folder": "Projects",
         "note": "Bearer secret-filter-token",
         "nested": ["kmcp_nested_secret_01", {"password": "pw123"}],
     }
@@ -207,7 +207,7 @@ def test_query_logger_on_writes_redacted_jsonl_tail_and_toggle_off(tmp_path: Pat
             client_label="desktop",
             token_id="tok-abc",
             transport="streamable-http",
-            query="검색 Bearer tok_secret kmcp_querySecret_99",
+            query="search Bearer tok_secret kmcp_querySecret_99",
             filters=caller_filters,
             limit=10,
             rerank_requested=True,
@@ -246,7 +246,7 @@ def test_query_logger_on_writes_redacted_jsonl_tail_and_toggle_off(tmp_path: Pat
         assert "tok_secret" not in entry["query"]
         assert "kmcp_querySecret_99" not in entry["query"]
         assert "[REDACTED]" in entry["query"]
-        assert "검색" in entry["query"]
+        assert "search" in entry["query"]
         assert "secret-filter-token" not in entry["filters"]["note"]
         assert "kmcp_nested_secret_01" not in entry["filters"]["nested"][0]
         assert "pw123" not in json.dumps(entry["filters"])

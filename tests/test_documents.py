@@ -88,7 +88,7 @@ def test_git_timestamp_failure_falls_back_to_filesystem_dates(settings, monkeypa
 
 
 def test_sidecar_metadata_overrides_path_rule_and_unknown_security_rejects(settings):
-    source = settings.vault_root / "10_Daily" / "entry.txt"
+    source = settings.vault_root / "Daily" / "entry.txt"
     source.parent.mkdir(parents=True)
     source.write_text("A public-looking entry.", encoding="utf-8")
     source.with_name("entry.txt.meta.yaml").write_text(
@@ -132,12 +132,12 @@ def test_discovery_applies_ignore_rules_and_does_not_escape_vault(settings):
 
 
 def test_configured_path_rule_classifies_document_type(settings):
-    source = settings.vault_root / "10_Daily" / "entry.txt"
+    source = settings.vault_root / "Daily" / "entry.txt"
     source.parent.mkdir(parents=True)
     source.write_text("Daily note", encoding="utf-8")
     configured = _with_vault_yaml(
         settings,
-        "types:\n  rules:\n    diary:\n      paths:\n        - '10_Daily/**'\n",
+        "types:\n  rules:\n    diary:\n      paths:\n        - 'Daily/**'\n",
     )
 
     doc = parse_source(source, configured)
@@ -147,11 +147,11 @@ def test_configured_path_rule_classifies_document_type(settings):
 
 
 def test_legacy_knowledge_types_yaml_is_ignored(settings):
-    source = settings.vault_root / "10_Daily" / "entry.txt"
+    source = settings.vault_root / "Daily" / "entry.txt"
     source.parent.mkdir(parents=True)
     source.write_text("Daily note", encoding="utf-8")
     (settings.project_root / ".knowledge-types.yaml").write_text(
-        "types:\n  diary:\n    paths:\n      - '10_Daily/**'\n", encoding="utf-8"
+        "types:\n  diary:\n    paths:\n      - 'Daily/**'\n", encoding="utf-8"
     )
 
     doc = parse_source(source, settings)
@@ -160,8 +160,8 @@ def test_legacy_knowledge_types_yaml_is_ignored(settings):
     assert doc.document_type_source == "fallback"
 
 
-def test_unconfigured_korean_filename_falls_back_to_other_without_hardcoded_inference(settings):
-    for name in ("수상-notes.txt", "경험-retro.txt", "아이디어-memo.txt", "브레인스토밍.txt"):
+def test_unconfigured_filename_falls_back_to_other_without_hardcoded_inference(settings):
+    for name in ("award-notes.txt", "experience-retro.txt", "idea-memo.txt", "brainstorming.txt"):
         source = settings.vault_root / name
         source.write_text("Unconfigured note", encoding="utf-8")
 
@@ -241,28 +241,28 @@ def test_markdown_excludes_fenced_code_blocks_and_records_line_pointers(settings
         "\n".join(
             [
                 "---",
-                "title: 코드 블록 테스트",
+                "title: Code Block Test",
                 "---",
                 "",
-                "# 개요",
+                "# Overview",
                 "",
-                "문장 안의 `inline_id` 식별자는 유지되고 설명 산문도 남는다.",
+                "The `inline_id` identifier stays in the sentence and the prose remains.",
                 "",
-                "## 구현 세부",
+                "## Implementation Details",
                 "```python",
-                "# 파이썬 주석",
+                "# Python comment",
                 "def solve(x):",
                 "    return x + 1",
                 "```",
                 "",
-                "중간 설명 문단은 `inline_helper`를 호출해 동작한다.",
+                "The middle explanation paragraph calls `inline_helper` to run.",
                 "",
                 "~~~mermaid",
                 "graph TD",
                 "    A --> B",
                 "~~~",
                 "",
-                "마무리 설명 문단.",
+                "Closing explanation paragraph.",
                 "",
             ]
         ),
@@ -276,17 +276,17 @@ def test_markdown_excludes_fenced_code_blocks_and_records_line_pointers(settings
     assert len(chunks) == 2
     assert chunks[0].code_blocks == ()
     assert "`inline_id`" in chunks[0].document
-    assert chunks[1].heading_path == ("개요", "구현 세부")
+    assert chunks[1].heading_path == ("Overview", "Implementation Details")
     assert chunks[1].code_blocks == ("L10-L14 (python)", "L18-L21 (mermaid)")
-    assert chunks[1].document == "중간 설명 문단은 `inline_helper`를 호출해 동작한다.\n\n마무리 설명 문단."
+    assert chunks[1].document == "The middle explanation paragraph calls `inline_helper` to run.\n\nClosing explanation paragraph."
     for chunk in chunks:
-        assert "파이썬 주석" not in chunk.document
-        assert "파이썬 주석" not in chunk.embedding_text
+        assert "Python comment" not in chunk.document
+        assert "Python comment" not in chunk.embedding_text
         assert "def solve" not in chunk.document
         assert "def solve" not in chunk.embedding_text
         assert "graph TD" not in chunk.document
         assert "graph TD" not in chunk.embedding_text
-        assert all("파이썬 주석" not in heading for heading in chunk.heading_path)
+        assert all("Python comment" not in heading for heading in chunk.heading_path)
 
 
 def test_code_only_heading_preserves_heading_chunk_with_pointer(settings):
@@ -294,9 +294,9 @@ def test_code_only_heading_preserves_heading_chunk_with_pointer(settings):
     source.write_text(
         "\n".join(
             [
-                "# 자료구조",
+                "# Data Structures",
                 "",
-                "### 우선순위 큐 (std::priority_queue)",
+                "### Priority Queue (std::priority_queue)",
                 "",
                 "```cpp",
                 "#include <queue>",
@@ -304,9 +304,9 @@ def test_code_only_heading_preserves_heading_chunk_with_pointer(settings):
                 "pq.push(1);",
                 "```",
                 "",
-                "### 일반 설명",
+                "### General Notes",
                 "",
-                "힙 속성을 유지하며 최댓값을 꺼낸다.",
+                "Maintains the heap property while popping the maximum element.",
                 "",
             ]
         ),
@@ -317,13 +317,13 @@ def test_code_only_heading_preserves_heading_chunk_with_pointer(settings):
     chunks = chunk_document(doc, WhitespaceTokenizer())
 
     assert len(chunks) == 2
-    assert chunks[0].document == "우선순위 큐 (std::priority_queue)"
-    assert chunks[0].heading_path == ("자료구조", "우선순위 큐 (std::priority_queue)")
+    assert chunks[0].document == "Priority Queue (std::priority_queue)"
+    assert chunks[0].heading_path == ("Data Structures", "Priority Queue (std::priority_queue)")
     assert chunks[0].start_line == 3
     assert chunks[0].end_line == 3
     assert chunks[0].code_blocks == ("L5-L9 (cpp)",)
     assert "priority_queue<int> pq" not in chunks[0].embedding_text
-    assert chunks[1].document == "힙 속성을 유지하며 최댓값을 꺼낸다."
+    assert chunks[1].document == "Maintains the heap property while popping the maximum element."
     assert chunks[1].code_blocks == ()
 
 
@@ -335,7 +335,7 @@ def test_markdown_excludes_trailing_related_sections_and_keeps_official_sources(
                 "markdown:",
                 "  related_sections:",
                 "    headings:",
-                "      - '연결된 지식'",
+                "      - 'Related Links'",
                 "    strip_leading_numbers: true",
                 "    strip_leading_prefixes: ['🔗', '🧭', '📚']",
                 "    strip_trailing_suffixes: ['(Links)', '(Quick Links)']",
@@ -348,31 +348,31 @@ def test_markdown_excludes_trailing_related_sections_and_keeps_official_sources(
         "\n".join(
             [
                 "---",
-                "title: RAG 설계 노트",
+                "title: RAG Design Notes",
                 "---",
                 "",
-                "# 핵심 개념",
+                "# Core Concepts",
                 "",
-                "검색과 생성의 결합 원리.",
+                "Combining retrieval and generation.",
                 "",
-                "## 공식 출처와 확인 범위",
+                "## Official Sources and Scope",
                 "",
-                "공식 문서 v1.2 기준 확인 완료.",
+                "Verified against official docs v1.2.",
                 "",
-                "## 5. 🔗 내 경험 연결 & 흔한 오해",
+                "## 5. 🔗 Personal Experience & Common Pitfalls",
                 "",
-                "### 5.1 내 경험과 연결하기",
+                "### 5.1 Connecting to My Experience",
                 "",
-                "프로젝트에서 임계값을 직접 조정했다.",
+                "Adjusted the threshold directly in the project.",
                 "",
                 "",
-                "## 7. 🔗 연결된 지식 (Links)",
-                "- [[40_Resources/other|다른 노트]]",
+                "## 7. 🔗 Related Links (Links)",
+                "- [[Resources/other|Other Note]]",
                 "",
-                "### 관련 하위",
-                "- [[10_Daily/2026-11-16|어제 일기]]",
-                "- [[20_Projects/alpha|알파 프로젝트]]",
-                "- [[30_Areas/notes|영역 노트]]",
+                "### Related Sublinks",
+                "- [[Daily/2026-11-16|Yesterday's Entry]]",
+                "- [[Projects/alpha|Project Alpha]]",
+                "- [[Areas/notes|Area Note]]",
                 "",
             ]
         ),
@@ -386,24 +386,24 @@ def test_markdown_excludes_trailing_related_sections_and_keeps_official_sources(
     assert len(trailing_chunks) == 3
     assert all(chunk.related_links_lines == "L20-L26" for chunk in trailing_chunks)
     combined = "\n".join(chunk.document for chunk in trailing_chunks)
-    assert "공식 문서 v1.2 기준 확인 완료." in combined
-    assert "프로젝트에서 임계값을 직접 조정했다." in combined
-    for excluded in ("40_Resources/other", "관련 하위", "20_Projects/alpha"):
+    assert "Verified against official docs v1.2." in combined
+    assert "Adjusted the threshold directly in the project." in combined
+    for excluded in ("Resources/other", "Related Sublinks", "Projects/alpha"):
         assert all(excluded not in chunk.document and excluded not in chunk.embedding_text for chunk in trailing_chunks)
 
     dashboard_source = configured.vault_root / "dashboard.md"
     dashboard_source.write_text(
         "\n".join(
             [
-                "# 볼트 대시보드",
+                "# Vault Dashboard",
                 "",
-                "## 🔗 연결된 지식 (Links)",
-                "- [[hub/one|허브 1]]",
-                "- [[hub/two|허브 2]]",
+                "## 🔗 Related Links (Links)",
+                "- [[hub/one|Hub 1]]",
+                "- [[hub/two|Hub 2]]",
                 "",
-                "## 사용 원칙",
+                "## Usage Principles",
                 "",
-                "출처 날짜를 항상 기록한다.",
+                "Always record the source date.",
                 "",
             ]
         ),
@@ -415,8 +415,8 @@ def test_markdown_excludes_trailing_related_sections_and_keeps_official_sources(
 
     assert dashboard_doc.related_links_lines == "L3-L5"
     assert len(dashboard_chunks) == 1
-    assert dashboard_chunks[0].heading_path == ("볼트 대시보드", "사용 원칙")
-    assert dashboard_chunks[0].document == "출처 날짜를 항상 기록한다."
+    assert dashboard_chunks[0].heading_path == ("Vault Dashboard", "Usage Principles")
+    assert dashboard_chunks[0].document == "Always record the source date."
     assert dashboard_chunks[0].related_links_lines == "L3-L5"
     assert "hub/one" not in dashboard_chunks[0].embedding_text
 
@@ -429,8 +429,8 @@ def test_markdown_fence_and_related_section_edge_cases(settings):
                 "markdown:",
                 "  related_sections:",
                 "    headings:",
-                "      - '시작 위치 및 관련 문서'",
-                "      - '관련 문서'",
+                "      - 'Quick Start & Related Notes'",
+                "      - 'Related Notes'",
                 "    strip_leading_numbers: true",
                 "    strip_leading_prefixes: ['🧭', '📚']",
                 "    strip_trailing_suffixes: ['(Quick Links)']",
@@ -442,32 +442,32 @@ def test_markdown_fence_and_related_section_edge_cases(settings):
     source.write_text(
         "\n".join(
             [
-                "# 문서 제목",                          # 1
-                "````markdown",                         # 2
-                "```",                                  # 3
-                "# not a heading",                      # 4
-                "```",                                  # 5
-                "````",                                 # 6
-                "",                                     # 7
-                "## 무언어 펜스",                        # 8
-                "본문 설명.",                            # 9
-                "```",                                  # 10
-                "plain block",                          # 11
-                "```",                                  # 12
-                "",                                     # 13
-                "## 🧭 시작 위치 및 관련 문서 (Quick Links)", # 14
-                "```bash",                              # 15
-                "# comment inside ignored section",     # 16
-                "```",                                  # 17
-                "- [[a|첫 링크]]",                       # 18
-                "",                                     # 19
-                "## 3.1 📚 관련 문서",                   # 20
-                "- [[b|둘째 링크]]",                     # 21
-                "",                                     # 22
-                "## 마지막 본문",                        # 23
-                "끝 단락.",                              # 24
-                "~~~text",                              # 25 (unclosed fence at EOF)
-                "unclosed line",                        # 26
+                "# Document Title",                       # 1
+                "````markdown",                           # 2
+                "```",                                    # 3
+                "# not a heading",                        # 4
+                "```",                                    # 5
+                "````",                                   # 6
+                "",                                       # 7
+                "## Unlabeled Fence",                     # 8
+                "Body description.",                      # 9
+                "```",                                    # 10
+                "plain block",                            # 11
+                "```",                                    # 12
+                "",                                       # 13
+                "## 🧭 Quick Start & Related Notes (Quick Links)",  # 14
+                "```bash",                                # 15
+                "# comment inside ignored section",       # 16
+                "```",                                    # 17
+                "- [[a|First Link]]",                     # 18
+                "",                                       # 19
+                "## 3.1 📚 Related Notes",                # 20
+                "- [[b|Second Link]]",                    # 21
+                "",                                       # 22
+                "## Final Body",                          # 23
+                "Closing paragraph.",                     # 24
+                "~~~text",                                # 25 (unclosed fence at EOF)
+                "unclosed line",                          # 26
             ]
         ),
         encoding="utf-8",
@@ -477,24 +477,24 @@ def test_markdown_fence_and_related_section_edge_cases(settings):
     chunks = chunk_document(doc, WhitespaceTokenizer())
 
     assert doc.related_links_lines == "L14-L18, L20-L21"
-    assert [c.document for c in chunks] == ["문서 제목", "본문 설명.", "끝 단락."]
+    assert [c.document for c in chunks] == ["Document Title", "Body description.", "Closing paragraph."]
     assert chunks[0].code_blocks == ("L2-L6 (markdown)",)
     assert chunks[1].code_blocks == ("L10-L12",)
     assert chunks[2].code_blocks == ("L25-L26 (text)",)
     assert all(c.related_links_lines == "L14-L18, L20-L21" for c in chunks)
 
 
-def test_neutral_defaults_do_not_exclude_korean_related_headings(settings):
-    source = settings.vault_root / "korean-links.md"
+def test_neutral_defaults_do_not_exclude_related_headings(settings):
+    source = settings.vault_root / "related-links.md"
     source.write_text(
         "\n".join(
             [
-                "# 노트",
+                "# Note",
                 "",
-                "본문 설명.",
+                "Body description.",
                 "",
-                "## 🔗 연결된 지식 (Links)",
-                "- [[40_Resources/other|다른 노트]]",
+                "## 🔗 Related Links (Links)",
+                "- [[Resources/other|Other Note]]",
             ]
         ),
         encoding="utf-8",
@@ -505,8 +505,8 @@ def test_neutral_defaults_do_not_exclude_korean_related_headings(settings):
 
     assert doc.related_links_lines is None
     assert len(chunks) == 2
-    assert chunks[1].heading_path == ("노트", "🔗 연결된 지식 (Links)")
-    assert "40_Resources/other" in chunks[1].document
+    assert chunks[1].heading_path == ("Note", "🔗 Related Links (Links)")
+    assert "Resources/other" in chunks[1].document
 
 
 def test_related_sections_heading_patterns_and_strip_leading_numbers_false(settings):

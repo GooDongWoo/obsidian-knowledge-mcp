@@ -203,3 +203,40 @@ def test_env_examples_contain_no_real_secret_tokens():
         assert template_path.is_file(), f"Missing template: {template_path}"
         content = template_path.read_text(encoding="utf-8")
         assert "kmcp_" not in content, f"Unexpected token prefix in {filename}"
+
+
+def test_ordinary_tests_block_parent_knowledge_and_env_loading(tmp_path):
+    from knowledge_mcp import config
+
+    assert "KNOWLEDGE_ISOLATION_SENTINEL" not in os.environ
+    (tmp_path / ".env").write_text("KNOWLEDGE_ISOLATION_SENTINEL=leaked\n", encoding="utf-8")
+    config._load_env_file(tmp_path)
+    assert "KNOWLEDGE_ISOLATION_SENTINEL" not in os.environ
+
+
+def test_real_model_marker_is_checked_at_collection_before_env_cleanup(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    shutil.copy(_REPO_ROOT / "tests" / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "test_opt_in.py").write_text(
+        "import pytest\n@pytest.mark.real_models\ndef test_probe():\n    assert False, 'opt-in reached'\n",
+        encoding="utf-8",
+    )
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("KNOWLEDGE_")}
+    environment["PYTHONPATH"] = str(_REPO_ROOT / "src")
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-o",
+        "markers=real_models: real model opt-in",
+        str(tmp_path),
+    ]
+    result = subprocess.run(command, cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and "1 skipped" in result.stdout
+    environment["KNOWLEDGE_RUN_REAL_MODELS"] = "1"
+    result = subprocess.run(command, cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1 and "opt-in reached" in result.stdout
