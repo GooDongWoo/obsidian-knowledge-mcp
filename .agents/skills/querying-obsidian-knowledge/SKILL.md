@@ -19,12 +19,12 @@ The invocation method for `obsidian_knowledge` tools depends on the AI client an
     - Tools are lazily loaded and not directly visible in the function declaration list to conserve tokens.
     - Invoke them via `call_mcp_tool(ServerName="obsidian_knowledge", ToolName="...", Arguments={...})`.
 - **CLI Direct Mode (No-MCP / Corporate Policy Environments)**:
-  - When `obsidian_knowledge` MCP is not registered or is restricted by corporate policy, invoke `knowledge-mcp find`, `knowledge-mcp status`, and `knowledge-mcp sync` directly via shell (`knowledge-mcp` / `.venv\Scripts\knowledge-mcp.exe`) instead of falling back to plain grep or PowerShell keyword search.
+  - When `obsidian_knowledge` MCP is not registered or is restricted by corporate policy, invoke `knowledge-mcp find`, `knowledge-mcp status`, and `knowledge-mcp sync` directly via shell (`knowledge-mcp`, or your environment's binary path if not on `PATH`) instead of falling back to plain grep or shell keyword search.
   - Default `stdout` returns MCP-parity JSON (`{"result": [...]}` for `find`), while daemon startup/readiness progress and errors go to `stderr`. An already-running daemon (`127.0.0.1:28765`) requires no `KNOWLEDGE_VAULT_ROOT` env var in the caller shell.
-  - If the daemon exits after single-shot agent shell commands on Windows (due to caller Job Object termination), install the per-user OS service once (`knowledge-mcp daemon install`, default `--on-demand`) so the OS service manager launches the daemon outside the caller job/cgroup.
-  - Exit codes: `0` success, `1` general/validation/execution error or partial `sync` failure, `2` daemon not running, `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` readiness wait (`--wait-timeout`) or HTTP request (`--timeout`) timeout.
+  - If the daemon exits after single-shot agent shell commands (due to caller process-group, cgroup, or Windows Job Object termination), install the per-user OS service once (`knowledge-mcp daemon install`, default `--on-demand`) so the OS service manager launches the daemon outside the caller session.
+  - Exit codes: `0` success, `1` general/validation/execution error or partial `sync` failure, `2` daemon not running, `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` readiness wait (`--wait-timeout`) or HTTP request (`--timeout`) timeout, `5` authentication failure.
 - ⚠️ **No Early Fallback**:
-  - Do not mistakenly conclude "the tool does not exist" simply because it is not directly visible in the function list (such as in Antigravity environments) or because MCP is unregistered, and bypass it with PowerShell/grep keyword search.
+  - Do not mistakenly conclude "the tool does not exist" simply because it is not directly visible in the function list (such as in Antigravity environments) or because MCP is unregistered, and bypass it with shell/grep keyword search.
   - Fall back to keyword search only when both MCP and `knowledge-mcp` CLI return an actual unrecoverable execution error (e.g., exit code `2` with `--no-auto-start` or daemon startup failure).
 
 ---
@@ -57,30 +57,30 @@ The invocation method for `obsidian_knowledge` tools depends on the AI client an
   )
   ```
 - **CLI Direct Mode (No-MCP / Shell Invocation)**:
-  ```powershell
+  ```bash
   knowledge-mcp find "<query for independent unit concept>" --limit 8
   # Optional filters: -t diary,experience -f md --created-from YYYY-MM-DD --include-private --no-rerank --text
   ```
-  - Default `stdout` is MCP-parity JSON (`{"result": [...]}`), sharing the exact same schema, `limit <= retrieval.max_limit` (default `20`), `retrieval.default_limit` (default `8`), and `include_private=false` constraints as `qdrant-find`. Exit codes: `0` success, `1` validation/execution error, `2` daemon not running (`--no-auto-start`), `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` timeout.
+  - Default `stdout` is MCP-parity JSON (`{"result": [...]}`), sharing the exact same schema, `limit <= retrieval.max_limit` (default `20`), `retrieval.default_limit` (default `8`), and `include_private=false` constraints as `qdrant-find`. Exit codes: `0` success, `1` validation/execution error, `2` daemon not running (`--no-auto-start`), `3` daemon not ready (`--no-wait` or `503 daemon_unavailable`), `4` timeout, `5` authentication failure.
 
 #### Parameter Constraints
 - `query` (string, required): Search query string (minimum 1 character excluding whitespace).
 - `limit` (integer, default: `retrieval.default_limit`, built-in default `8`): **Range of 1 to `retrieval.max_limit` required** (built-in default `20`; runtime validation rejects values exceeding configured `retrieval.max_limit`).
 - `rerank` (boolean, default: `true`):
   - `false`: RRF (Dense + BM25) hybrid fusion score (0 to less than 1).
-  - `true`: Cross-Encoder (`bge-reranker-v2-m3-ko`) second-stage reranking score. Recommended when semantic relevance is critical.
+  - `true`: Second-stage score from the configured cross-encoder reranker (default: `BAAI/bge-reranker-v2-m3`). Recommended when semantic relevance is critical.
 - `include_private` (boolean, default: `false`): Whether to include `security: private` documents. Set to `true` only when the user explicitly requests or approves including private documents.
 - `document_type` (list[string] | null): Document type filter.
   - Matches explicit frontmatter/sidecar `document_type` (or configured `metadata.fields.document_type` aliases), user-defined path rules in `.knowledge.yaml` (`types.rules`, copied from `.knowledge.yaml.example` or configured via `KNOWLEDGE_CONFIG_PATH`), or `types.default` (`"other"` by default) when unmatched.
 - `file_type` (list[string] | null): File extension filter (choose from `["md"]`, `["txt"]`, `["pdf"]`).
-- `created_from` / `created_to` (string | null): Creation date range (`YYYY-MM-DD` format, 00:00:00 to 23:59:59 in configured `metadata.timezone`, default `"local"` e.g. `"Asia/Seoul"`).
+- `created_from` / `created_to` (string | null): Creation date range (`YYYY-MM-DD` format, 00:00:00 to 23:59:59 in configured `metadata.timezone`, default `"local"`, e.g., `"UTC"` or `"America/New_York"`).
 - `modified_from` / `modified_to` (string | null): Modification date range (`YYYY-MM-DD` format, same configured `metadata.timezone`).
 
 #### Returned Data (`SearchResult`) Structure and Source Verification
 Search results are returned in the following structure:
 ```json
 {
-  "source_path": "Vault relative path (e.g., 20_Projects/.../note.md)",
+  "source_path": "Vault relative path (e.g., Projects/.../note.md)",
   "document": "Chunk body text (without fenced code blocks or trailing related-links sections)",
   "heading_path": ["Main Heading", "Subheading"],
   "start_line": 15,
@@ -118,7 +118,7 @@ Call to check index health before searching, or to verify reflection after synch
   )
   ```
 - **CLI Direct Mode (No-MCP / Shell Invocation)**:
-  ```powershell
+  ```bash
   knowledge-mcp status
   ```
   - Never auto-starts a stopped daemon (returns exit code `2` if stopped). Default `stdout` is the exact `knowledge-index-status` JSON payload (add `--text` for human-readable summary).
@@ -149,11 +149,11 @@ Call when the user explicitly requests synchronization or when updating the inde
   )
   ```
 - **CLI Direct Mode (No-MCP / Shell Invocation)**:
-  ```powershell
+  ```bash
   knowledge-mcp sync
   # Add --force-full-hash if needed; never pass --rebuild without explicit user approval
   ```
-  - Default `stdout` is the per-model `IndexRunSummary` JSON. Exit code `0` means all models completed with `failed == 0`; exit code `1` indicates error or partial sync failure; exit code `4` indicates timeout (`--timeout` default `300`s).
+  - Default `stdout` is the per-model `IndexRunSummary` JSON. Exit code `0` means all models completed with `failed == 0`; exit code `1` indicates error or partial sync failure; exit code `4` indicates timeout (`--timeout` default `300`s); exit code `5` indicates authentication failure.
 
 - ⚠️ **Handling Proxy / CLI Timeouts (`no-retry-on-sync-timeout`)**:
   - The timeout for the FastMCP stdio proxy is 15 seconds (and `knowledge-mcp sync --timeout` defaults to 300s). If a timeout occurs, synchronization may still be progressing in the background daemon.
