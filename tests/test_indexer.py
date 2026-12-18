@@ -805,7 +805,7 @@ async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, 
             [
                 "markdown:",
                 "  related_sections:",
-                "    headings: ['연결된 지식']",
+                "    headings: ['Related Links']",
                 "    strip_leading_prefixes: ['🔗']",
                 "    strip_trailing_suffixes: ['(Links)']",
                 "",
@@ -823,8 +823,8 @@ async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, 
                 "```python",
                 "secret_code = 123",
                 "```",
-                "## 🔗 연결된 지식 (Links)",
-                "- [[other|연결대상]]",
+                "## 🔗 Related Links (Links)",
+                "- [[other|linked-target]]",
                 "",
             ]
         ),
@@ -846,7 +846,7 @@ async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, 
     assert current[0].payload["metadata"]["code_blocks"] == ["L3-L5 (python)"]
     assert current[0].payload["metadata"]["related_links_lines"] == "L6-L7"
     assert "secret_code" not in current[0].payload["document"]
-    assert "연결대상" not in current[0].payload["document"]
+    assert "linked-target" not in current[0].payload["document"]
 
 
 @pytest.mark.anyio
@@ -857,7 +857,7 @@ async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_misma
             [
                 "markdown:",
                 "  related_sections:",
-                "    headings: ['연결된 지식']",
+                "    headings: ['Related Links']",
                 "    strip_leading_prefixes: ['🔗']",
                 "    strip_trailing_suffixes: ['(Links)']",
                 "",
@@ -875,8 +875,8 @@ async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_misma
                 "```python",
                 "code_line = 1",
                 "```",
-                "## 🔗 연결된 지식 (Links)",
-                "- [[other|링크]]",
+                "## 🔗 Related Links (Links)",
+                "- [[other|link-target]]",
                 "",
             ]
         ),

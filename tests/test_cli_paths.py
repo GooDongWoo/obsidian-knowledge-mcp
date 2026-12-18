@@ -282,9 +282,9 @@ def test_cli_find_parses_multiword_query_and_csv_filters(monkeypatch, capsys):
             "result": [
                 {
                     "point_id": "p1",
-                    "document": "본문",
+                    "document": "Sample body",
                     "source_path": "note.md",
-                    "heading_path": ["헤딩"],
+                    "heading_path": ["Heading"],
                     "start_line": 1,
                     "end_line": 3,
                     "score": 0.88,
@@ -299,7 +299,7 @@ def test_cli_find_parses_multiword_query_and_csv_filters(monkeypatch, capsys):
     monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
 
     code = cli.main([
-        "find", "CUDA", "최적화",
+        "find", "CUDA", "optimization",
         "-n", "5",
         "-t", "diary,experience",
         "-t", "award",
@@ -318,7 +318,7 @@ def test_cli_find_parses_multiword_query_and_csv_filters(monkeypatch, capsys):
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 29999
     assert captured["payload"] == {
-        "query": "CUDA 최적화",
+        "query": "CUDA optimization",
         "limit": 5,
         "document_type": ["diary", "experience", "award"],
         "file_type": ["md", "txt"],
@@ -343,7 +343,7 @@ def test_cli_find_text_mode_and_error_exit_codes(monkeypatch, capsys):
         "knowledge_mcp.daemon_client.find_via_daemon",
         lambda *a, **kw: {"result": []},
     )
-    assert cli.main(["find", "없음", "--text"]) == 0
+    assert cli.main(["find", "missing", "--text"]) == 0
     assert capsys.readouterr().out.strip() == "No results found."
 
     for exc, expected_code in (
@@ -355,7 +355,7 @@ def test_cli_find_text_mode_and_error_exit_codes(monkeypatch, capsys):
             "knowledge_mcp.daemon_client.find_via_daemon",
             lambda *a, _exc=exc, **kw: (_ for _ in ()).throw(_exc),
         )
-        assert cli.main(["find", "질의"]) == expected_code
+        assert cli.main(["find", "query"]) == expected_code
         out = capsys.readouterr()
         assert out.out == ""
         assert str(exc) in out.err
@@ -422,7 +422,7 @@ def test_cli_find_option_forwarding_and_autostart_timeout(tmp_path, monkeypatch,
 
     monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
     code = cli.main([
-        "find", "테스트",
+        "find", "test",
         "--embedding-model", "dragonkue/BGE-m3-ko",
         "--host", "127.0.0.2",
         "--port", "29876",
@@ -462,7 +462,7 @@ def test_cli_find_option_forwarding_and_autostart_timeout(tmp_path, monkeypatch,
         "start_daemon_process",
         lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("daemon startup timed out")),
     )
-    assert cli.main(["find", "질의", "--client", "claude-code"]) == 4
+    assert cli.main(["find", "query", "--client", "claude-code"]) == 4
     err = capsys.readouterr().err
     assert "timed out" in err
     assert env_clients[-1] == "claude-code"
@@ -558,11 +558,11 @@ def test_cli_find_omits_limit_by_default_and_forwards_explicit_limit(monkeypatch
 
     monkeypatch.setattr("knowledge_mcp.daemon_client.find_via_daemon", fake_find)
 
-    assert cli.main(["find", "기본값"]) == 0
+    assert cli.main(["find", "default-query"]) == 0
     capsys.readouterr()
     assert "limit" not in payloads[-1]
 
-    assert cli.main(["find", "명시값", "-n", "12"]) == 0
+    assert cli.main(["find", "explicit-query", "-n", "12"]) == 0
     capsys.readouterr()
     assert payloads[-1]["limit"] == 12
 
@@ -920,7 +920,7 @@ def test_cli_sub_mode_blocks_local_commands_and_routes_remote(tmp_path, monkeypa
     monkeypatch.setattr("knowledge_mcp.daemon_client.status_via_daemon", fake_status)
     monkeypatch.setattr("knowledge_mcp.daemon_client.sync_via_daemon", fake_sync)
 
-    assert cli.main(["find", "원격검색"]) == 0
+    assert cli.main(["find", "remote-search"]) == 0
     capsys.readouterr()
     assert captured_find["kwargs"]["base_url"] == remote_url
     assert captured_find["kwargs"]["token"] == "kmcp_saved_sub_token"

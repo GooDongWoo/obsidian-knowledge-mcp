@@ -259,7 +259,7 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             # Generate a query log entry and an error trace log entry
             find_ok = await anon_http.post(
                 f"{base}/api/find",
-                json={"query": "대시보드 테스트 쿼리"},
+                json={"query": "dashboard test query"},
                 headers={"Authorization": f"Bearer {home_body['token']}"},
             )
             assert find_ok.status_code == 200
@@ -267,7 +267,7 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             should_fail = True
             find_err = await anon_http.post(
                 f"{base}/api/find",
-                json={"query": "에러 트리거 쿼리"},
+                json={"query": "error trigger query"},
                 headers={"Authorization": f"Bearer {work_body['token']}"},
             )
             assert find_err.status_code == 500
@@ -280,7 +280,7 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             assert qlogs_body["kind"] == "query"
             assert len(qlogs_body["entries"]) == 2
             assert qlogs_body["entries"][0]["client_label"] == "home-laptop"
-            assert qlogs_body["entries"][0]["query"] == "대시보드 테스트 쿼리"
+            assert qlogs_body["entries"][0]["query"] == "dashboard test query"
             assert qlogs_body["entries"][1]["client_label"] == "work-pc"
             assert qlogs_body["entries"][1]["error_code"] == "search_failed"
 

@@ -39,8 +39,8 @@ async def test_proxy_mirrors_client_protocol_to_http_backend(mode, modern, monke
     async with serve_http(backend) as url:
         async with Client(create_stdio_proxy(url), mode=mode) as client:
             assert (client.protocol_version == "2026-07-28") is modern
-            result = await client.call_tool("echo", {"text": "한글"})
-            assert result.data["text"] == "한글"
+            result = await client.call_tool("echo", {"text": "hello world"})
+            assert result.data["text"] == "hello world"
             assert result.data["protocol"] == client.protocol_version
 
 

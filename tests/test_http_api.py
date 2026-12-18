@@ -54,14 +54,14 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
             return [
                 SearchResult(
                     point_id="p1",
-                    document="본문 내용",
-                    source_path="20_Projects/note.md",
+                    document="Body content",
+                    source_path="Projects/note.md",
                     document_type="experience",
                     file_type="md",
                     security_level="public",
-                    created_at="2025-01-01T00:00:00+09:00",
-                    modified_at="2025-01-02T00:00:00+09:00",
-                    heading_path=["제목", "소제목"],
+                    created_at="2025-01-01T00:00:00Z",
+                    modified_at="2025-01-02T00:00:00Z",
+                    heading_path=["Title", "Subtitle"],
                     start_line=10,
                     end_line=20,
                     code_blocks=["L22-L30 (python)"],
@@ -70,7 +70,7 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
                     rerank_requested=request.rerank,
                     rerank_applied=request.rerank,
                     rerank_error=None,
-                    embedding_text="internal secret title\n본문 내용",
+                    embedding_text="internal secret title\nBody content",
                 )
             ]
 
@@ -97,7 +97,7 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
             api_find = await http.post(
                 f"{base}/api/find",
                 json={
-                    "query": "CUDA 최적화",
+                    "query": "CUDA optimization",
                     "document_type": ["experience"],
                     "file_type": ["md"],
                     "created_from": "2025-01-01",
@@ -113,20 +113,20 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
             api_body = api_find.json()
             assert "result" in api_body and len(api_body["result"]) == 1
             item = api_body["result"][0]
-            assert item["source_path"] == "20_Projects/note.md"
+            assert item["source_path"] == "Projects/note.md"
             assert item["code_blocks"] == ["L22-L30 (python)"]
             assert item["related_links_lines"] == "L40-L45"
             assert "embedding_text" not in item
 
             req = recorded_requests[-1]
-            assert req.query == "CUDA 최적화"
+            assert req.query == "CUDA optimization"
             assert req.document_type == ["experience"]
             assert req.file_type == ["md"]
             assert req.include_private is True
             assert req.limit == 5
             assert req.rerank is False
 
-            mcp_find = await mcp_client.call_tool("qdrant-find", {"query": "CUDA 최적화", "rerank": False, "limit": 5})
+            mcp_find = await mcp_client.call_tool("qdrant-find", {"query": "CUDA optimization", "rerank": False, "limit": 5})
             mcp_items = mcp_find.data["result"] if isinstance(mcp_find.data, dict) else mcp_find.data
             assert api_body["result"] == mcp_items
 
@@ -146,7 +146,7 @@ async def test_api_find_status_sync_happy_path_and_mcp_parity(tmp_path, monkeypa
             assert sync_calls[-1]["force_full_hash"] is True
 
     db_text = application.operation_log.database_text_for_test()
-    for sensitive in ("CUDA 최적화", "20_Projects/note.md", "본문 내용", "internal secret title", "L22-L30"):
+    for sensitive in ("CUDA optimization", "Projects/note.md", "Body content", "internal secret title", "L22-L30"):
         assert sensitive not in db_text
     with sqlite3.connect(settings.runtime_dir / "state.sqlite3") as connection:
         rows = connection.execute("SELECT result_count, rerank_requested, rerank_applied FROM queries").fetchall()
@@ -369,13 +369,13 @@ async def test_api_concurrent_sync_serializes_and_daemon_log_stays_private(tmp_p
                     http.post(f"{base}/api/sync", json={"force_full_hash": True}),
                 )
                 assert r1.status_code == 200 and r2.status_code == 200
-                find_resp = await http.post(f"{base}/api/find", json={"query": "민감검색어_secret"})
+                find_resp = await http.post(f"{base}/api/find", json={"query": "sensitive_query_secret"})
                 assert find_resp.status_code == 200
 
     assert overlapped is False
     assert calls >= 3
     log_text = "".join(p.read_text(encoding="utf-8") for p in settings.runtime_dir.glob("daemon.log*"))
-    assert "민감검색어_secret" not in log_text
+    assert "sensitive_query_secret" not in log_text
     assert "note.md" not in log_text
 
 
@@ -545,7 +545,7 @@ async def test_auth_middleware_wire_health_401_session_and_per_client_query_logg
             http_find = await http.post(
                 f"{base}/api/find",
                 json={
-                    "query": "홈 랩톱 검색어",
+                    "query": "home laptop query",
                     "document_type": ["diary"],
                     "created_from": "2025-01-01",
                     "include_private": True,
@@ -561,7 +561,7 @@ async def test_auth_middleware_wire_health_401_session_and_per_client_query_logg
                 headers={"Authorization": f"Bearer {work_token}"},
             )
             async with Client(work_transport) as work_client:
-                mcp_res = await work_client.call_tool("qdrant-find", {"query": "회사 PC 검색어"})
+                mcp_res = await work_client.call_tool("qdrant-find", {"query": "work pc query"})
                 assert not mcp_res.is_error
 
     # Verify opt-in query.jsonl recorded both with distinct client labels, token_ids, and transports
@@ -574,7 +574,7 @@ async def test_auth_middleware_wire_health_401_session_and_per_client_query_logg
     assert http_entry["client_label"] == "home-laptop"
     assert http_entry["token_id"] == home_meta["id"]
     assert http_entry["transport"] == "http"
-    assert http_entry["query"] == "홈 랩톱 검색어"
+    assert http_entry["query"] == "home laptop query"
     assert http_entry["filters"] == {
         "document_type": ["diary"],
         "created_from": "2025-01-01",
@@ -587,13 +587,13 @@ async def test_auth_middleware_wire_health_401_session_and_per_client_query_logg
     assert mcp_entry["client_label"] == "work-pc"
     assert mcp_entry["token_id"] == work_meta["id"]
     assert mcp_entry["transport"] == "mcp"
-    assert mcp_entry["query"] == "회사 PC 검색어"
+    assert mcp_entry["query"] == "work pc query"
     assert mcp_entry["result_count"] == 1
     assert mcp_entry["error_code"] is None
 
     # state.sqlite3 MUST remain payload-free
     db_text = application.operation_log.database_text_for_test()
-    for sensitive in ("홈 랩톱 검색어", "회사 PC 검색어", "home-laptop", "work-pc", home_token, work_token, "note.md"):
+    for sensitive in ("home laptop query", "work pc query", "home-laptop", "work-pc", home_token, work_token, "note.md"):
         assert sensitive not in db_text
 
 
@@ -631,7 +631,7 @@ async def test_optin_error_trace_captures_search_failure_while_daemon_log_stays_
                     while (await http.get(f"{base}/api/status")).json()["state"] != "ready":
                         await anyio.sleep(0.01)
 
-                failed = await http.post(f"{base}/api/find", json={"query": "에러유발쿼리"})
+                failed = await http.post(f"{base}/api/find", json={"query": "error-triggering-query"})
                 assert failed.status_code == 500
                 assert failed.json()["code"] == "search_failed"
                 assert "sensitive" not in failed.text
@@ -656,7 +656,7 @@ async def test_optin_error_trace_captures_search_failure_while_daemon_log_stays_
     daemon_log_text = "".join(p.read_text(encoding="utf-8") for p in settings.runtime_dir.glob("daemon.log*"))
     assert "sensitive-search-boom" not in daemon_log_text
     assert "kmcp_secretValue123" not in daemon_log_text
-    assert "에러유발쿼리" not in daemon_log_text
+    assert "error-triggering-query" not in daemon_log_text
 
 
 @pytest.mark.anyio

@@ -39,9 +39,9 @@ class FakeEmbeddingProvider:
         return [1.0] + [0.0] * 1023
 
 
-def chunk(path, text="프로젝트 알파", **changes):
+def chunk(path, text="Project Alpha", **changes):
     return replace(Chunk(
-        source_path=path, document=text, embedding_text="제목\n" + text,
+        source_path=path, document=text, embedding_text="Title\n" + text,
         chunk_index=0, document_type="experience", document_type_source="frontmatter",
         file_type="md", security_level="public",
         created_at="2025-03-01T10:30:00+09:00", modified_at="2026-09-14T23:59:00+09:00",
@@ -83,7 +83,7 @@ async def test_server_accepts_multilingual_bm25_document():
         await client.create_collection(name, vectors_config={}, sparse_vectors_config={
             "bm25": models.SparseVectorParams(modifier=models.Modifier.IDF),
         })
-        document = models.Document(text="프로젝트 알파 Kubernetes", model="qdrant/bm25",
+        document = models.Document(text="Project Alpha Kubernetes", model="qdrant/bm25",
                                    options={"tokenizer": "multilingual", "language": "none"})
         await client.upsert(name, [models.PointStruct(id=1, vector={"bm25": document})], wait=True)
         result = await client.query_points(name, query=document, using="bm25", with_vectors=True)
@@ -100,11 +100,11 @@ async def test_schema_and_default_private_exclusion(store):
 
     await store.replace_generation("public.md", "g1", [chunk("public.md")], file_hash="a" * 64)
     await store.replace_generation("private.md", "g2", [chunk("private.md", security_level="private")], file_hash="b" * 64)
-    results = await store.hybrid_search(SearchRequest(query="프로젝트 알파"))
+    results = await store.hybrid_search(SearchRequest(query="Project Alpha"))
     assert {r.source_path for r in results} == {"public.md"}
-    assert results[0].document == "프로젝트 알파"
+    assert results[0].document == "Project Alpha"
     assert (results[0].start_line, results[0].end_line) == (3, 5)
-    included = await store.hybrid_search(SearchRequest(query="프로젝트 알파", include_private=True))
+    included = await store.hybrid_search(SearchRequest(query="Project Alpha", include_private=True))
     assert {r.source_path for r in included} == {"public.md", "private.md"}
     info = await store.client.get_collection(store.settings.collection_name)
     assert info.config.params.vectors["dense"].size == 1024
@@ -121,12 +121,12 @@ async def test_schema_and_default_private_exclusion(store):
 async def test_embedding_text_round_trip(store):
     path = store.settings.vault_root / "filename.md"
     body = " ".join(f"token{i}" for i in range(430))
-    path.write_text(f"---\ntitle: 다른 제목\n---\n# 검색 헤딩\n{body}\n", encoding="utf-8")
+    path.write_text(f"---\ntitle: Alternate Title\n---\n# Search Heading\n{body}\n", encoding="utf-8")
     source = parse_source(path, store.settings)
     chunks = chunk_document(source, WhitespaceTokenizer())
     assert len(chunks) == 2
     assert len(chunks[0].embedding_text.split()) == 400
-    assert chunks[0].embedding_text.startswith("다른 제목\n검색 헤딩\n")
+    assert chunks[0].embedding_text.startswith("Alternate Title\nSearch Heading\n")
 
     point_ids = await store.replace_generation(
         source.source_path, "g1", chunks, file_hash=sha256(path.read_bytes()).hexdigest(),
@@ -152,9 +152,9 @@ async def test_invalid_embedding_text_round_trip_uses_legacy_candidate(store, st
     else:
         await store.client.set_payload(name, {"embedding_text": stored_value}, points=point_ids, wait=True)
 
-    candidate, = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파"))
+    candidate, = await store.hybrid_candidates(SearchRequest(query="Project Alpha"))
     assert candidate.embedding_text is None
-    assert candidate.document == "프로젝트 알파"
+    assert candidate.document == "Project Alpha"
 
 
 @pytest.mark.anyio
@@ -171,7 +171,7 @@ async def test_model_reads_selected_collection(tmp_path):
     try:
         await store.ensure_schema()
         await store.replace_generation("bge.md", "g1", [chunk("bge.md")], file_hash="a" * 64)
-        found = await router.hybrid_search(SearchRequest(query="프로젝트 알파", embedding_model=model, rerank=False))
+        found = await router.hybrid_search(SearchRequest(query="Project Alpha", embedding_model=model, rerank=False))
         assert {item.source_path for item in found} == {"bge.md"}
     finally:
         if await store.client.collection_exists(store.settings.collection_name):
@@ -197,7 +197,7 @@ async def test_generation_replacement_failure_cleanup_and_deletion(store):
     store.embedding_provider.embed_documents = original
     retained = await store.client.retrieve(store.settings.collection_name, first)
     assert len(retained) == 1
-    second = await store.replace_generation(source, "g2", [chunk(source, "새 프로젝트")], file_hash="b" * 64)
+    second = await store.replace_generation(source, "g2", [chunk(source, "New Project")], file_hash="b" * 64)
     assert first != second
     assert not await store.client.retrieve(store.settings.collection_name, first)
     await store.replace_generation("orphan.md", "unfinished", [chunk("orphan.md")], file_hash="c" * 64)
@@ -255,7 +255,7 @@ async def test_filtered_rrf_and_per_source_cap(store, monkeypatch):
 
     monkeypatch.setattr(store.client, "query_points", capture)
     results = await store.hybrid_search(SearchRequest(
-        query="프로젝트 알파", document_type=["experience"], file_type=["md"],
+        query="Project Alpha", document_type=["experience"], file_type=["md"],
         created_from="2025-03-01", created_to="2025-03-01",
         modified_from="2026-09-14", modified_to="2026-09-14", limit=20,
     ))
@@ -291,7 +291,7 @@ def test_invalid_search_requests_rejected(changes):
     from knowledge_mcp.search import SearchRequest
 
     with pytest.raises(ValueError):
-        SearchRequest(**{"query": "프로젝트", **changes})
+        SearchRequest(**{"query": "project", **changes})
 
 
 @pytest.mark.anyio
@@ -386,7 +386,7 @@ async def test_code_blocks_and_related_links_round_trip(store):
             [
                 "markdown:",
                 "  related_sections:",
-                '    headings: ["연결된 지식"]',
+                '    headings: ["Related Links"]',
                 '    strip_leading_prefixes: ["🔗"]',
                 '    strip_trailing_suffixes: ["(Links)"]',
                 "",
@@ -401,15 +401,15 @@ async def test_code_blocks_and_related_links_round_trip(store):
         "\n".join(
             [
                 "---",
-                "title: 코드 포인터 테스트",
+                "title: Code Pointer Test",
                 "---",
-                "# 본문 섹션",
-                "핵심 설명 본문 토큰",
+                "# Body Section",
+                "core explanation body token",
                 "```python",
                 "secret_code_token = 1",
                 "```",
-                "## 🔗 연결된 지식 (Links)",
-                "- [[other|타문서링크]]",
+                "## 🔗 Related Links (Links)",
+                "- [[other|other-doc-link]]",
                 "",
             ]
         ),
@@ -424,17 +424,17 @@ async def test_code_blocks_and_related_links_round_trip(store):
     await store.replace_generation(
         source.source_path, "g-v2", chunks, file_hash=sha256(path.read_bytes()).hexdigest()
     )
-    candidates = await store.hybrid_candidates(SearchRequest(query="핵심 설명 본문 토큰"))
-    results = await store.hybrid_search(SearchRequest(query="핵심 설명 본문 토큰"))
+    candidates = await store.hybrid_candidates(SearchRequest(query="core explanation body token"))
+    results = await store.hybrid_search(SearchRequest(query="core explanation body token"))
 
     assert len(candidates) == 1
     assert len(results) == 1
     for item in (candidates[0], results[0]):
-        assert item.document == "핵심 설명 본문 토큰"
+        assert item.document == "core explanation body token"
         assert "secret_code_token" not in item.document
         assert "secret_code_token" not in (item.embedding_text or "")
-        assert "타문서링크" not in item.document
-        assert "타문서링크" not in (item.embedding_text or "")
+        assert "other-doc-link" not in item.document
+        assert "other-doc-link" not in (item.embedding_text or "")
         assert item.code_blocks == ["L6-L8 (python)"]
         assert item.related_links_lines == "L9-L10"
 
@@ -473,7 +473,7 @@ async def test_legacy_and_malformed_code_blocks_metadata_defaults_safely(
             wait=True,
         )
 
-    candidate, = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파"))
+    candidate, = await store.hybrid_candidates(SearchRequest(query="Project Alpha"))
     assert candidate.code_blocks == expected_blocks
     assert candidate.related_links_lines == expected_related
 
@@ -571,13 +571,13 @@ async def test_custom_retrieval_tuning_applies_prefetch_rerank_cap_and_source_li
         await store.replace_generation(
             "doc_a.md",
             "g1",
-            [chunk("doc_a.md", f"프로젝트 알파 chunk {i}", chunk_index=i) for i in range(4)],
+            [chunk("doc_a.md", f"Project Alpha chunk {i}", chunk_index=i) for i in range(4)],
             file_hash="a" * 64,
         )
         await store.replace_generation(
             "doc_b.md",
             "g1",
-            [chunk("doc_b.md", f"프로젝트 알파 other {i}", chunk_index=i) for i in range(2)],
+            [chunk("doc_b.md", f"Project Alpha other {i}", chunk_index=i) for i in range(2)],
             file_hash="b" * 64,
         )
 
@@ -589,7 +589,7 @@ async def test_custom_retrieval_tuning_applies_prefetch_rerank_cap_and_source_li
             return await original_query_points(*args, **kwargs)
 
         monkeypatch.setattr(store.client, "query_points", spy_query_points)
-        candidates = await store.hybrid_candidates(SearchRequest(query="프로젝트 알파", limit=10))
+        candidates = await store.hybrid_candidates(SearchRequest(query="Project Alpha", limit=10))
         assert [branch.limit for branch in observed[0]["prefetch"]] == [5, 5]
         assert observed[0]["limit"] == 3
         assert len(candidates) == 3
@@ -607,7 +607,7 @@ async def test_custom_retrieval_tuning_applies_prefetch_rerank_cap_and_source_li
             encoding="utf-8",
         )
         store.settings = replace(store.settings, vault_config=None)
-        results = await store.hybrid_search(SearchRequest(query="프로젝트 알파", limit=10))
+        results = await store.hybrid_search(SearchRequest(query="Project Alpha", limit=10))
         assert [branch.limit for branch in observed[1]["prefetch"]] == [10, 10]
         assert observed[1]["limit"] == 7
         assert sum(1 for item in results if item.source_path == "doc_a.md") == 3
@@ -619,7 +619,7 @@ async def test_custom_retrieval_tuning_applies_prefetch_rerank_cap_and_source_li
             encoding="utf-8",
         )
         store.settings = replace(store.settings, vault_config=None)
-        capped = await store.hybrid_search(SearchRequest(query="프로젝트 알파", limit=10))
+        capped = await store.hybrid_search(SearchRequest(query="Project Alpha", limit=10))
         assert sum(1 for item in capped if item.source_path == "doc_a.md") == 1
         assert sum(1 for item in capped if item.source_path == "doc_b.md") == 1
     finally:
@@ -668,18 +668,18 @@ async def test_search_filter_and_qdrant_boundaries_follow_configured_timezone(tm
             file_hash="a" * 64,
         )
         march1_utc = await store.hybrid_search(
-            SearchRequest(query="프로젝트 알파", created_from="2025-03-01", created_to="2025-03-01")
+            SearchRequest(query="Project Alpha", created_from="2025-03-01", created_to="2025-03-01")
         )
         assert [item.source_path for item in march1_utc] == ["boundary.md"]
 
         (project / ".knowledge.yaml").write_text("metadata:\n  timezone: '+09:00'\n", encoding="utf-8")
         store.settings = replace(store.settings, vault_config=None)
         march1_seoul = await store.hybrid_search(
-            SearchRequest(query="프로젝트 알파", created_from="2025-03-01", created_to="2025-03-01")
+            SearchRequest(query="Project Alpha", created_from="2025-03-01", created_to="2025-03-01")
         )
         assert march1_seoul == []
         march2_seoul = await store.hybrid_search(
-            SearchRequest(query="프로젝트 알파", created_from="2025-03-02", created_to="2025-03-02")
+            SearchRequest(query="Project Alpha", created_from="2025-03-02", created_to="2025-03-02")
         )
         assert [item.source_path for item in march2_seoul] == ["boundary.md"]
     finally:

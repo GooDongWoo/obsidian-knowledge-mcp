@@ -3,7 +3,7 @@ title: Source fixture
 document_type: brainstorming
 security: private
 created_at: 2025-03-01
-modified_at: 2025-03-02T03:04:05+09:00
+modified_at: 2025-03-02T03:04:05Z
 ---
 
 # Product thinking

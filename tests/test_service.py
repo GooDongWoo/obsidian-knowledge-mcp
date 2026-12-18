@@ -431,6 +431,7 @@ def test_launchd_user_service_uninstall_ignores_other_project(service_settings, 
 
 
 def _host_supports_cp949_win32_codec() -> bool:
+    # Intentional CP949 encoding check for Korean Windows console output regression test below.
     sample = "성공".encode("cp949")
     for codec in ("oem", "mbcs"):
         try:
@@ -442,6 +443,7 @@ def _host_supports_cp949_win32_codec() -> bool:
 
 
 def test_run_service_cmd_decodes_cp949_and_utf16le_bytes_on_win32(monkeypatch):
+    # Intentional CP949 console decoding regression test (Korean Windows schtasks output).
     cp949_msg = "성공: 예약된 작업이 만들어졌습니다.".encode("cp949")
     xml_text = '<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><WorkingDirectory>C:\\work</WorkingDirectory></Exec></Actions></Task>'
     utf16_bom_bytes = xml_text.encode("utf-16")

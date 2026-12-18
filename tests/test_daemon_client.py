@@ -258,14 +258,14 @@ def test_configure_console_utf8_reconfigures_and_tolerates_plain_streams(monkeyp
     assert calls == [("stdout", {"encoding": "utf-8", "errors": "replace"})]
 
 
-def test_text_and_json_formatters_preserve_korean_and_pointers():
+def test_text_and_json_formatters_preserve_unicode_and_pointers():
     find_payload = {
         "result": [
             {
                 "point_id": "p1",
-                "document": "CUDA 공유 메모리 최적화 사례",
-                "source_path": "20_Projects/cuda.md",
-                "heading_path": ["최적화", "공유 메모리"],
+                "document": "CUDA shared memory optimization — café",
+                "source_path": "Projects/cuda.md",
+                "heading_path": ["Optimization", "Shared Memory"],
                 "start_line": 12,
                 "end_line": 25,
                 "page": None,
@@ -279,17 +279,17 @@ def test_text_and_json_formatters_preserve_korean_and_pointers():
         ]
     }
     raw_json = format_json(find_payload)
-    assert "CUDA 공유 메모리 최적화 사례" in raw_json
+    assert "CUDA shared memory optimization — café" in raw_json
     assert json.loads(raw_json) == find_payload
 
     text = format_find_text(find_payload)
     assert "Found 1 result(s)" in text
     assert "rerank: applied" in text
-    assert "20_Projects/cuda.md:L12-L25" in text
-    assert "최적화 > 공유 메모리" in text
+    assert "Projects/cuda.md:L12-L25" in text
+    assert "Optimization > Shared Memory" in text
     assert "code_blocks: L30-L50 (cpp)" in text
     assert "related_links: L80-L85" in text
-    assert "CUDA 공유 메모리 최적화 사례" in text
+    assert "CUDA shared memory optimization — café" in text
     assert format_find_text({"result": []}) == "No results found."
     assert "score=0.0000" in format_find_text({"result": [{"source_path": "a.md", "score": None, "document": "x"}]})
 
@@ -359,7 +359,7 @@ async def test_client_roundtrip_against_real_http_daemon(tmp_path, monkeypatch):
         port = int(port_str)
 
         found = await anyio.to_thread.run_sync(
-            lambda: find_via_daemon(host, port, {"query": "한글 질의"}, wait=True, wait_timeout=5.0, poll_interval=0.01)
+            lambda: find_via_daemon(host, port, {"query": "sample query"}, wait=True, wait_timeout=5.0, poll_interval=0.01)
         )
         assert found["result"][0]["source_path"] == "note.md"
 
@@ -688,7 +688,7 @@ async def test_client_login_and_authenticated_roundtrip_against_real_daemon(tmp_
             lambda: find_via_daemon(
                 "127.0.0.1",
                 1,
-                {"query": "인증 검색"},
+                {"query": "authenticated search"},
                 token=token,
                 base_url=base_url,
                 remote_mode=True,

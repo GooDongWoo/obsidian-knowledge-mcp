@@ -86,7 +86,7 @@ def test_hash_and_verify_password() -> None:
     assert verify_password("correct-horse-battery", encoded_2) is True
     assert verify_password("wrong-password", encoded_1) is False
 
-    # Unicode support
+    # Intentional Unicode password regression test: verify scrypt handles non-ASCII UTF-8 passwords.
     unicode_hash = hash_password("비밀번호-테스트-1234")
     assert verify_password("비밀번호-테스트-1234", unicode_hash) is True
     assert verify_password("비밀번호-테스트-1235", unicode_hash) is False
