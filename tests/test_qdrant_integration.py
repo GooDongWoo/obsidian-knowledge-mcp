@@ -163,7 +163,7 @@ async def test_model_reads_selected_collection(tmp_path):
     from knowledge_mcp.search import SearchRequest
 
     name = "knowledge_bge_" + uuid4().hex
-    model = "dragonkue/BGE-m3-ko"
+    model = Settings.DEFAULT_DENSE_MODEL
     store = await make_store(
         Settings(tmp_path, tmp_path / ".knowledge", Settings.DEFAULT_QDRANT_URL, name, model, "test"),
     )
@@ -323,24 +323,26 @@ async def test_interrupted_upsert_keeps_completed_generation_until_cleanup(store
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("existing", [False, True])
-async def test_three_dimensional_provider_cannot_create_or_accept_schema(store, monkeypatch, existing):
+async def test_dimension_mismatch_or_invalid_dimension_is_rejected(store, monkeypatch, existing):
     name = store.settings.collection_name
     metadata = (await store.client.get_collection(name)).config.metadata
     await store.client.delete_collection(name)
     if existing:
         await store.client.create_collection(
-            name, vectors_config={"dense": models.VectorParams(size=3, distance=models.Distance.COSINE)},
+            name, vectors_config={"dense": models.VectorParams(size=384, distance=models.Distance.COSINE)},
             sparse_vectors_config={"bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)},
             metadata=metadata,
         )
-    monkeypatch.setattr(store.embedding_provider, "get_vector_size", lambda: 3)
-    with pytest.raises(ValueError, match="1024"):
-        await store.ensure_schema()
-    if existing:
+        # Existing 384-dim collection must fail schema verification when provider reports 1024.
+        with pytest.raises(ValueError, match="schema mismatch"):
+            await store.ensure_schema()
         info = await store.client.get_collection(name)
-        assert info.config.params.vectors["dense"].size == 3
+        assert info.config.params.vectors["dense"].size == 384
         assert not info.payload_schema
     else:
+        monkeypatch.setattr(store.embedding_provider, "get_vector_size", lambda: 0)
+        with pytest.raises(ValueError, match="positive integer"):
+            await store.ensure_schema()
         assert not await store.client.collection_exists(name)
 
 

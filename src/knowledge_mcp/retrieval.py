@@ -36,6 +36,10 @@ class MultiModelStore:
         self.retrieval_config = _resolve_retrieval_config(self.stores, retrieval_config)
 
     async def hybrid_search(self, request: SearchRequest) -> list[SearchResult]:
+        if request.embedding_model not in self.stores:
+            raise ValueError(
+                f"Unsupported embedding_model: {request.embedding_model!r}; configured: {sorted(self.stores)}"
+            )
         candidates = await self.stores[request.embedding_model].hybrid_candidates(request)
         applied, error_code = False, None
         if request.rerank and candidates:

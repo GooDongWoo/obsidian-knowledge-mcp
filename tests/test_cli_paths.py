@@ -82,24 +82,28 @@ def test_cli_embedding_text_backfill_missing_manifest_is_not_created(tmp_path, m
     assert not settings.runtime_dir.exists()
 
 
-def test_model_collections_returns_single_bge_model(tmp_path):
+def test_model_collections_returns_configured_model_and_collection(tmp_path):
+    from knowledge_mcp import cli
     from knowledge_mcp.cli import model_settings
     from knowledge_mcp.config import Settings
 
+    assert not hasattr(cli, "MODEL_COLLECTIONS")
     base = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
     models = model_settings(base)
-    assert set(models) == {"dragonkue/BGE-m3-ko"}
-    assert models["dragonkue/BGE-m3-ko"].collection_name == "obsidian_knowledge_bge_m3_ko_v1"
+    assert set(models) == {"BAAI/bge-m3"}
+    assert models["BAAI/bge-m3"].collection_name == "obsidian_knowledge_v1"
 
 
-def test_model_collections_respect_custom_collection(tmp_path):
+def test_model_collections_respect_custom_model_and_collection(tmp_path):
     from dataclasses import replace
     from knowledge_mcp.cli import model_settings
     from knowledge_mcp.config import Settings
 
     base = Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project")
-    models = model_settings(replace(base, collection_name="custom_knowledge"))
-    assert models["dragonkue/BGE-m3-ko"].collection_name == "custom_knowledge"
+    custom = replace(base, dense_model="sentence-transformers/all-MiniLM-L6-v2", collection_name="custom_knowledge")
+    models = model_settings(custom)
+    assert set(models) == {"sentence-transformers/all-MiniLM-L6-v2"}
+    assert models["sentence-transformers/all-MiniLM-L6-v2"].collection_name == "custom_knowledge"
 
 
 def test_rebuild_removes_collection_before_reindexing(tmp_path, monkeypatch):
@@ -145,9 +149,9 @@ def test_rebuild_removes_collection_before_reindexing(tmp_path, monkeypatch):
     assert cli.main(["rebuild"]) == 0
     assert calls == [
         "lock",
-        "delete:obsidian_knowledge_bge_m3_ko_v1",
-        "clear:dragonkue/BGE-m3-ko",
-        "sync:dragonkue/BGE-m3-ko",
+        "delete:obsidian_knowledge_v1",
+        "clear:BAAI/bge-m3",
+        "sync:BAAI/bge-m3",
         "unlock",
     ]
 

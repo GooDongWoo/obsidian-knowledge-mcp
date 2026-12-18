@@ -2,7 +2,7 @@
 
 import argparse
 import asyncio
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from functools import partial
 import getpass
 import inspect
@@ -37,10 +37,6 @@ from .daemon import (
 from .service import get_service_manager
 from .state import DATABASE_NAME, Manifest, OperationLog, index_lock
 
-
-MODEL_COLLECTIONS = {
-    "dragonkue/BGE-m3-ko": "obsidian_knowledge_bge_m3_ko_v1",
-}
 
 DEFAULT_DAEMON_HOST = os.environ.get("KNOWLEDGE_DAEMON_HOST", _DEFAULT_DAEMON_HOST)
 DEFAULT_DAEMON_PORT = int(os.environ.get("KNOWLEDGE_DAEMON_PORT", str(_DEFAULT_DAEMON_PORT)))
@@ -181,14 +177,8 @@ def _format_tokens_text(tokens: list[dict[str, Any]]) -> str:
 
 
 def model_settings(settings: Settings) -> dict[str, Settings]:
-    """Keep each model's vectors and manifest in a dedicated collection."""
-    collections = MODEL_COLLECTIONS if settings.collection_name == MODEL_COLLECTIONS[Settings.DEFAULT_DENSE_MODEL] else {
-        Settings.DEFAULT_DENSE_MODEL: settings.collection_name,
-    }
-    return {
-        model: replace(settings, dense_model=model, collection_name=collection)
-        for model, collection in collections.items()
-    }
+    """Map the configured dense model to its collection settings."""
+    return {settings.dense_model: settings}
 
 
 def _dependencies(settings: Settings, *, existing_index_only: bool = False):

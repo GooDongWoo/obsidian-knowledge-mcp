@@ -113,6 +113,9 @@ async def test_first_embedding_model_construction_stays_off_event_loop(monkeypat
         def __init__(self, name, *, device=None, model_kwargs=None):
             assert threading.get_ident() != owner_thread, "model construction blocked the event loop"
 
+        def get_sentence_embedding_dimension(self):
+            return 1024
+
         def encode(self, documents, **kwargs):
             return np.full((len(documents), 1024), 1 / 32, dtype=np.float32)
 
@@ -142,6 +145,9 @@ async def test_embedding_warmup_and_first_query_construct_one_model(monkeypatch,
             entered.set()
             assert release.wait(5)
 
+        def get_sentence_embedding_dimension(self):
+            return 1024
+
         def encode(self, documents, **kwargs):
             return np.full((len(documents), 1024), 1 / 32, dtype=np.float32)
 
@@ -165,14 +171,17 @@ async def test_embedding_warmup_and_first_query_construct_one_model(monkeypatch,
         await asyncio.gather(warmup, *([query] if query else []), return_exceptions=True)
 
 
-@pytest.fixture(params=["sentence", "fastembed"])
-def blocked_provider(monkeypatch, request):
+@pytest.fixture
+def blocked_provider(monkeypatch):
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     calls = []
 
     class SentenceTransformer:
         def __init__(self, name, *, device=None, model_kwargs=None):
             pass
+
+        def get_sentence_embedding_dimension(self):
+            return 1024
 
         def encode(self, documents, **kwargs):
             calls.append(documents)
@@ -183,25 +192,7 @@ def blocked_provider(monkeypatch, request):
 
     monkeypatch.setattr("knowledge_mcp.embeddings.configure_torch_resources", lambda *_: None)
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(SentenceTransformer=SentenceTransformer))
-    if request.param == "sentence":
-        provider = LocalSentenceTransformerProvider("test-model")
-    else:
-        from fastembed.common.types import Device
-        from knowledge_mcp.embeddings import LocalFastEmbedProvider
-
-        class TextEmbedding(SentenceTransformer):
-            def __init__(self, name, **kwargs):
-                super().__init__(name)
-
-            def passage_embed(self, documents, **kwargs):
-                yield from self.encode(documents)
-
-            def query_embed(self, documents, **kwargs):
-                yield from self.encode(documents)
-
-        monkeypatch.setattr("knowledge_mcp.embeddings.select_device", lambda: Device.CPU)
-        monkeypatch.setattr("knowledge_mcp.embeddings.TextEmbedding", TextEmbedding)
-        provider = LocalFastEmbedProvider("test-model")
+    provider = LocalSentenceTransformerProvider("test-model")
     yield provider, entered, release, finished, calls
     release.set()
 

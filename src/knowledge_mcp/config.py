@@ -9,9 +9,9 @@ from urllib.parse import urlsplit
 from .vault_config import VaultConfig, load_vault_config
 
 
-DENSE_MODELS = (
-    "dragonkue/BGE-m3-ko",
-)
+DEFAULT_DENSE_MODEL = "BAAI/bge-m3"
+DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
+DEFAULT_COLLECTION_NAME = "obsidian_knowledge_v1"
 
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 28765
@@ -36,6 +36,39 @@ def resolve_local_connect_host(bind_host: str) -> str:
     if ":" in stripped and not (stripped.startswith("[") and stripped.endswith("]")):
         return f"[{stripped}]"
     return stripped
+
+
+def normalize_local_qdrant_url(url: str) -> str:
+    """Normalize and validate a local http:// loopback Qdrant URL with an explicit port."""
+    if not isinstance(url, str):
+        raise ValueError("KNOWLEDGE_QDRANT_URL must be a string")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("KNOWLEDGE_QDRANT_URL must not be empty")
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme != "http":
+        raise ValueError(f"KNOWLEDGE_QDRANT_URL must use http:// on a loopback host, got {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"KNOWLEDGE_QDRANT_URL must not contain credentials: {url!r}")
+    if not parsed.hostname or not is_loopback_host(parsed.hostname):
+        raise ValueError(
+            f"KNOWLEDGE_QDRANT_URL must target a loopback host (127.0.0.1, localhost, ::1), got {url!r}"
+        )
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError(
+            f"KNOWLEDGE_QDRANT_URL must not include a path, query, or fragment: {url!r}"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"KNOWLEDGE_QDRANT_URL has an invalid port: {url!r}") from exc
+    if port is None or not (1 <= port <= 65535):
+        raise ValueError(f"KNOWLEDGE_QDRANT_URL must include a valid port (1-65535): {url!r}")
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
 
 
 def normalize_daemon_base_url(url: str) -> str:
@@ -170,7 +203,9 @@ def _load_env_file(
 @dataclass(frozen=True, slots=True)
 class Settings:
     DEFAULT_QDRANT_URL = "http://127.0.0.1:26333"
-    DEFAULT_DENSE_MODEL = DENSE_MODELS[0]
+    DEFAULT_DENSE_MODEL = DEFAULT_DENSE_MODEL
+    DEFAULT_RERANKER_MODEL = DEFAULT_RERANKER_MODEL
+    DEFAULT_COLLECTION_NAME = DEFAULT_COLLECTION_NAME
     vault_root: Path | None
     runtime_dir: Path
     qdrant_url: str
@@ -178,13 +213,11 @@ class Settings:
     dense_model: str
     client_name: str
     project_root: Path | None = None
+    reranker_model: str = DEFAULT_RERANKER_MODEL
     embedding_batch_size: int = 8
     reranker_batch_size: int = 8
     cpu_threads: int = 4
     cuda_memory_fraction: float | None = None
-    onnx_gpu_mem_limit: int | None = None
-    onnx_arena_extend_strategy: str = "kSameAsRequested"
-    onnx_intra_op_num_threads: int = 4
 
     qdrant_executable: str | None = None
     qdrant_native_storage: Path | None = None
@@ -271,6 +304,16 @@ class Settings:
         if self.env_file is not None:
             object.__setattr__(self, "env_file", Path(self.env_file))
 
+        if not isinstance(self.dense_model, str) or not self.dense_model.strip():
+            raise ValueError("dense_model must be a non-empty string")
+        object.__setattr__(self, "dense_model", self.dense_model.strip())
+
+        if not isinstance(self.reranker_model, str) or not self.reranker_model.strip():
+            raise ValueError("reranker_model must be a non-empty string")
+        object.__setattr__(self, "reranker_model", self.reranker_model.strip())
+
+        object.__setattr__(self, "qdrant_url", normalize_local_qdrant_url(self.qdrant_url))
+
         if self.inference_precision not in ("auto", "float32"):
             raise ValueError("inference_precision must be auto or float32")
         if type(self.daemon_idle_timeout_minutes) is not int or self.daemon_idle_timeout_minutes < 0:
@@ -278,10 +321,7 @@ class Settings:
         if self.node_role == "main" and self.vault_root is None:
             raise ValueError("vault_root is required when node_role is 'main'")
         if self.project_root is None:
-            if self.vault_root is not None:
-                object.__setattr__(self, "project_root", self.vault_root / "00_System" / "knowledge-mcp")
-            else:
-                object.__setattr__(self, "project_root", Path(__file__).resolve().parents[2])
+            object.__setattr__(self, "project_root", Path(__file__).resolve().parents[2])
         if self.vault_root is not None and self.project_root.resolve() == self.vault_root.resolve():
             raise ValueError("project_root must be outside the Vault root")
         if self.qdrant_native_storage is not None:
@@ -289,7 +329,7 @@ class Settings:
             if not value.is_absolute():
                 raise ValueError("qdrant_native_storage must be an absolute path")
             object.__setattr__(self, "qdrant_native_storage", value.resolve())
-        for name in ("embedding_batch_size", "reranker_batch_size", "cpu_threads", "onnx_intra_op_num_threads"):
+        for name in ("embedding_batch_size", "reranker_batch_size", "cpu_threads"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -301,11 +341,6 @@ class Settings:
                     or not 0 < self.cuda_memory_fraction <= 1):
                 raise ValueError("cuda_memory_fraction must be greater than 0 and at most 1")
             object.__setattr__(self, "cuda_memory_fraction", float(self.cuda_memory_fraction))
-        if self.onnx_gpu_mem_limit is not None:
-            if type(self.onnx_gpu_mem_limit) is not int or self.onnx_gpu_mem_limit < 1:
-                raise ValueError("onnx_gpu_mem_limit must be positive bytes")
-        if self.onnx_arena_extend_strategy not in ("kNextPowerOfTwo", "kSameAsRequested"):
-            raise ValueError("onnx_arena_extend_strategy must be kNextPowerOfTwo or kSameAsRequested")
         if self.config_path is not None:
             candidate = Path(self.config_path).expanduser()
             if not candidate.is_absolute():
@@ -380,10 +415,11 @@ class Settings:
             vault_root=vault_root,
             runtime_dir=project_root / ".knowledge",
             qdrant_url=cls.DEFAULT_QDRANT_URL,
-            collection_name="obsidian_knowledge_bge_m3_ko_v1",
+            collection_name=cls.DEFAULT_COLLECTION_NAME,
             dense_model=cls.DEFAULT_DENSE_MODEL,
             client_name="test",
             project_root=project_root,
+            reranker_model=cls.DEFAULT_RERANKER_MODEL,
             config_path=config_path,
         )
 
@@ -412,14 +448,15 @@ class Settings:
             )
         vault_root = Path(raw_vault).expanduser().resolve() if raw_vault else None
         project_root = Path(os.environ.get("KNOWLEDGE_PROJECT_ROOT") or package_project).expanduser().resolve()
-        qdrant_url = os.environ.get("KNOWLEDGE_QDRANT_URL", cls.DEFAULT_QDRANT_URL)
-        if qdrant_url == "http://127.0.0.1:6333":
-            qdrant_url = cls.DEFAULT_QDRANT_URL
-        if qdrant_url != cls.DEFAULT_QDRANT_URL:
-            raise ValueError("KNOWLEDGE_QDRANT_URL must be the local Qdrant URL")
+        qdrant_url = normalize_local_qdrant_url(os.environ.get("KNOWLEDGE_QDRANT_URL", cls.DEFAULT_QDRANT_URL))
         dense_model = os.environ.get("KNOWLEDGE_DENSE_MODEL", cls.DEFAULT_DENSE_MODEL)
-        if dense_model not in DENSE_MODELS:
-            raise ValueError(f"KNOWLEDGE_DENSE_MODEL must be one of {DENSE_MODELS}")
+        if not isinstance(dense_model, str) or not dense_model.strip():
+            raise ValueError("KNOWLEDGE_DENSE_MODEL must be a non-empty string")
+        dense_model = dense_model.strip()
+        reranker_model = os.environ.get("KNOWLEDGE_RERANKER_MODEL", cls.DEFAULT_RERANKER_MODEL)
+        if not isinstance(reranker_model, str) or not reranker_model.strip():
+            raise ValueError("KNOWLEDGE_RERANKER_MODEL must be a non-empty string")
+        reranker_model = reranker_model.strip()
         raw_config_path = os.environ.get("KNOWLEDGE_CONFIG_PATH")
 
         daemon_bind_host = (
@@ -448,10 +485,11 @@ class Settings:
             vault_root=vault_root,
             runtime_dir=project_root / ".knowledge",
             qdrant_url=qdrant_url,
-            collection_name=os.environ.get("KNOWLEDGE_COLLECTION", "obsidian_knowledge_bge_m3_ko_v1"),
+            collection_name=os.environ.get("KNOWLEDGE_COLLECTION", cls.DEFAULT_COLLECTION_NAME),
             dense_model=dense_model,
             client_name=client_name,
             project_root=project_root,
+            reranker_model=reranker_model,
             qdrant_executable=os.environ.get("KNOWLEDGE_QDRANT_EXECUTABLE") or None,
             qdrant_native_storage=Path(os.environ["KNOWLEDGE_QDRANT_NATIVE_STORAGE"])
                 if os.environ.get("KNOWLEDGE_QDRANT_NATIVE_STORAGE") else None,
@@ -460,10 +498,6 @@ class Settings:
             cpu_threads=int(os.environ.get("KNOWLEDGE_CPU_THREADS", "4")),
             cuda_memory_fraction=float(os.environ["KNOWLEDGE_CUDA_MEMORY_FRACTION"])
                 if os.environ.get("KNOWLEDGE_CUDA_MEMORY_FRACTION") else None,
-            onnx_gpu_mem_limit=int(os.environ["KNOWLEDGE_ONNX_GPU_MEM_LIMIT"])
-                if os.environ.get("KNOWLEDGE_ONNX_GPU_MEM_LIMIT") else None,
-            onnx_arena_extend_strategy=os.environ.get("KNOWLEDGE_ONNX_ARENA_EXTEND_STRATEGY", "kSameAsRequested"),
-            onnx_intra_op_num_threads=int(os.environ.get("KNOWLEDGE_ONNX_INTRA_OP_NUM_THREADS", "4")),
             inference_precision=os.environ.get("KNOWLEDGE_INFERENCE_PRECISION", "auto"),
             daemon_idle_timeout_minutes=int(os.environ.get("KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES", "0")),
             config_path=Path(raw_config_path) if (load_vault_config and node_role == "main" and raw_config_path) else None,

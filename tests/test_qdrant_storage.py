@@ -113,9 +113,127 @@ def test_native_finds_executable_on_path(settings, monkeypatch):
 def test_missing_binary_does_not_create_native_storage(settings, monkeypatch):
     from knowledge_mcp import qdrant_process as native
     monkeypatch.setattr(native, "_healthy", lambda url: False)
-    with pytest.raises(RuntimeError, match="KNOWLEDGE_QDRANT_EXECUTABLE"):
+    with pytest.raises(RuntimeError, match="Set KNOWLEDGE_QDRANT_EXECUTABLE to the absolute Qdrant executable path, or put qdrant on PATH") as exc_info:
         ensure_qdrant(settings)
+    assert "1.19.1" not in str(exc_info.value)
     assert not settings.qdrant_storage_dir.exists()
+
+
+@pytest.mark.parametrize("url,expected_port", [
+    ("http://127.0.0.1:6333", "6333"),
+    ("http://[::1]:16333", "16333"),
+])
+def test_native_launcher_accepts_custom_loopback_hosts_and_ports(settings, monkeypatch, url, expected_port):
+    from knowledge_mcp import qdrant_process as native
+    Path(settings.qdrant_executable).touch()
+    health = iter([False, False, True])
+    monkeypatch.setattr(native, "_healthy", lambda _url: next(health))
+    calls = []
+    process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(native.subprocess, "Popen", lambda *a, **k: calls.append((a, k)) or process)
+    custom_settings = replace(settings, qdrant_url=url)
+    ensure_qdrant(custom_settings)
+    env = calls[0][1]["env"]
+    assert env["QDRANT__SERVICE__HTTP_PORT"] == expected_port
+    assert env["QDRANT__SERVICE__GRPC_PORT"] == str(int(expected_port) + 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("vector_size", [384, 1024])
+async def test_qdrant_store_supports_dynamic_vector_dimensions_and_custom_loopback_url(tmp_path, monkeypatch, vector_size):
+    from qdrant_client import models as qmodels
+    from knowledge_mcp import qdrant_store
+    from knowledge_mcp.documents import Chunk
+
+    assert not hasattr(qdrant_store, "DENSE_SIZE")
+
+    created = {}
+    upserted = []
+
+    class FakeClient:
+        def __init__(self, *, url, cloud_inference):
+            self.url = url
+            self.cloud_inference = cloud_inference
+            self.exists = False
+
+        async def collection_exists(self, name):
+            return self.exists
+
+        async def create_collection(self, name, *, vectors_config, sparse_vectors_config, metadata):
+            created["name"] = name
+            created["size"] = vectors_config["dense"].size
+            created["metadata"] = metadata
+            self.exists = True
+
+        async def get_collection(self, name):
+            return SimpleNamespace(
+                config=SimpleNamespace(
+                    params=SimpleNamespace(
+                        vectors={"dense": qmodels.VectorParams(size=created["size"], distance=qmodels.Distance.COSINE)},
+                        sparse_vectors={"bm25": qmodels.SparseVectorParams(modifier=qmodels.Modifier.IDF)},
+                    ),
+                    metadata=created["metadata"],
+                ),
+                payload_schema={
+                    f"metadata.{field}": SimpleNamespace(data_type=dtype)
+                    for field, dtype in qdrant_store.PAYLOAD_INDEXES.items()
+                },
+            )
+
+        async def upsert(self, collection, points, wait=True):
+            upserted.extend(points)
+
+        async def delete(self, *args, **kwargs):
+            pass
+
+    class FakeProvider:
+        def get_vector_size(self):
+            return vector_size
+
+        async def embed_documents(self, docs):
+            return [[0.5] * vector_size for _ in docs]
+
+    monkeypatch.setattr(qdrant_store, "AsyncQdrantClient", FakeClient)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    settings = replace(
+        Settings.from_paths(vault_root=vault, project_root=tmp_path / "project"),
+        qdrant_url="http://localhost:16333",
+        dense_model=f"custom/model-{vector_size}",
+    )
+    store = qdrant_store.KnowledgeStore(settings, FakeProvider())
+    assert store.client.url == "http://localhost:16333"
+    await store.ensure_schema()
+    assert created["size"] == vector_size
+
+    chunk = Chunk(
+        source_path="note.md",
+        document="body",
+        embedding_text="title\nbody",
+        chunk_index=0,
+        document_type="other",
+        document_type_source="fallback",
+        file_type="md",
+        security_level="public",
+        created_at="2025-01-01T00:00:00+00:00",
+        modified_at="2025-01-01T00:00:00+00:00",
+    )
+    point_ids = await store.replace_generation("note.md", "g1", [chunk], file_hash="h1")
+    assert len(point_ids) == 1
+    assert len(upserted[0].vector["dense"]) == vector_size
+
+    # Mismatched vector length from provider is rejected.
+    async def wrong_dim_embed(docs):
+        return [[0.5] * (vector_size + 1) for _ in docs]
+
+    store.embedding_provider.embed_documents = wrong_dim_embed
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        await store.replace_generation("note.md", "g2", [chunk], file_hash="h2")
+
+    # KnowledgeStore validates qdrant_url even if a settings-like object bypasses Settings.__post_init__.
+    bad_settings = SimpleNamespace(qdrant_url="https://remote.example:26333", vault_root=vault)
+    with pytest.raises(ValueError, match="KNOWLEDGE_QDRANT_URL"):
+        qdrant_store.KnowledgeStore(bad_settings, FakeProvider())  # type: ignore[arg-type]
 
 
 def test_native_storage_rejects_relative_override(settings):
