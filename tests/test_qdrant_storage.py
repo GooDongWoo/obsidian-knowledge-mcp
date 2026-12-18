@@ -119,11 +119,14 @@ def test_missing_binary_does_not_create_native_storage(settings, monkeypatch):
     assert not settings.qdrant_storage_dir.exists()
 
 
-@pytest.mark.parametrize("url,expected_port", [
-    ("http://127.0.0.1:6333", "6333"),
-    ("http://[::1]:16333", "16333"),
+@pytest.mark.parametrize("url,expected_host,expected_port,expected_grpc_port", [
+    ("http://127.0.0.1:6333", "127.0.0.1", "6333", "6334"),
+    ("http://[::1]:16333", "::1", "16333", "16334"),
+    ("http://127.0.0.1:65535", "127.0.0.1", "65535", "65534"),
 ])
-def test_native_launcher_accepts_custom_loopback_hosts_and_ports(settings, monkeypatch, url, expected_port):
+def test_native_launcher_accepts_custom_loopback_hosts_and_ports(
+    settings, monkeypatch, url, expected_host, expected_port, expected_grpc_port
+):
     from knowledge_mcp import qdrant_process as native
     Path(settings.qdrant_executable).touch()
     health = iter([False, False, True])
@@ -134,8 +137,9 @@ def test_native_launcher_accepts_custom_loopback_hosts_and_ports(settings, monke
     custom_settings = replace(settings, qdrant_url=url)
     ensure_qdrant(custom_settings)
     env = calls[0][1]["env"]
+    assert env["QDRANT__SERVICE__HOST"] == expected_host
     assert env["QDRANT__SERVICE__HTTP_PORT"] == expected_port
-    assert env["QDRANT__SERVICE__GRPC_PORT"] == str(int(expected_port) + 1)
+    assert env["QDRANT__SERVICE__GRPC_PORT"] == expected_grpc_port
 
 
 @pytest.mark.anyio

@@ -52,6 +52,8 @@ def _start_native(settings: Settings):
     if endpoint.scheme != "http" or not is_loopback_host(endpoint.hostname or ""):
         raise ValueError("Native Qdrant automatic start requires a local HTTP endpoint")
     port = endpoint.port or 26333
+    grpc_port = port - 1 if port == 65535 else port + 1
+    bind_host = "::1" if endpoint.hostname == "::1" else "127.0.0.1"
     storage = settings.qdrant_storage_dir.resolve()
     prepare_native_storage(storage)
     config = storage / ".knowledge-native.yaml"
@@ -59,9 +61,9 @@ def _start_native(settings: Settings):
     # Exclude inherited Qdrant options that could override isolation/binding.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("QDRANT__")}
     environment.update({
-        "QDRANT__SERVICE__HOST": "127.0.0.1",
+        "QDRANT__SERVICE__HOST": bind_host,
         "QDRANT__SERVICE__HTTP_PORT": str(port),
-        "QDRANT__SERVICE__GRPC_PORT": str(port + 1),
+        "QDRANT__SERVICE__GRPC_PORT": str(grpc_port),
         "QDRANT__STORAGE__STORAGE_PATH": str(storage),
         "QDRANT__STORAGE__SNAPSHOTS_PATH": str(storage / "snapshots"),
         "QDRANT__STORAGE__TEMP_PATH": str(storage / "tmp"),

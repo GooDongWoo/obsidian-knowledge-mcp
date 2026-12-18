@@ -121,6 +121,33 @@ def test_start_daemon_process_launches(settings):
         assert mock_popen.call_args.kwargs["stderr"] == __import__("subprocess").DEVNULL
 
 
+def test_start_daemon_process_forwards_reranker_model_and_qdrant_url(settings, monkeypatch):
+    from dataclasses import replace
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 9999
+    mock_proc.poll.return_value = None
+
+    # Ensure child env reflects settings rather than stale inherited env vars.
+    monkeypatch.setenv("KNOWLEDGE_RERANKER_MODEL", "stale/reranker")
+    monkeypatch.setenv("KNOWLEDGE_QDRANT_URL", "http://127.0.0.1:26333")
+    custom = replace(
+        settings,
+        dense_model="sentence-transformers/all-MiniLM-L6-v2",
+        reranker_model="cross-encoder/ms-marco-MiniLM-L-6-v2",
+        qdrant_url="http://[::1]:16333",
+    )
+
+    with patch("knowledge_mcp.daemon.is_daemon_running", side_effect=[False, False, True]), \
+         patch("subprocess.Popen", return_value=mock_proc) as mock_popen:
+        assert start_daemon_process(custom, port=28765, timeout=5.0) == 9999
+
+    child_env = mock_popen.call_args.kwargs["env"]
+    assert child_env["KNOWLEDGE_DENSE_MODEL"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert child_env["KNOWLEDGE_RERANKER_MODEL"] == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert child_env["KNOWLEDGE_QDRANT_URL"] == "http://[::1]:16333"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only headless process flags")
 def test_start_daemon_process_win32_headless(settings):
     import subprocess
