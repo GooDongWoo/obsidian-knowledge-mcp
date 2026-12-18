@@ -65,6 +65,7 @@ async def legacy_point_records(indexer):
     return records
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_preserves_index(indexer, monkeypatch):
     vault = indexer.settings.vault_root
@@ -102,6 +103,7 @@ async def test_embedding_text_backfill_preserves_index(indexer, monkeypatch):
     assert (repeated.checked_points, repeated.missing_points, repeated.updated_points, repeated.blocked_sources) == (1, 0, 0, 0)
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("mismatch", ["changed_file", "sidecar", "point_id", "wrong_heading", "existing_value",
                                       "missing_file", "added_file", "orphan", "vault", "model", "existing_array"])
@@ -153,6 +155,7 @@ async def test_embedding_text_backfill_blocks_stale_generation(indexer, mismatch
     assert (await client.scroll(collection, limit=256, with_vectors=True))[0] == expected
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_does_not_create_collection(indexer):
     client = indexer.store.client
@@ -163,6 +166,7 @@ async def test_embedding_text_backfill_does_not_create_collection(indexer):
     assert not await client.collection_exists(collection)
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_resumes_after_interruption(indexer, monkeypatch):
     import asyncio
@@ -192,6 +196,7 @@ async def test_embedding_text_backfill_resumes_after_interruption(indexer, monke
     assert (recovered.checked_points, recovered.missing_points, recovered.updated_points, recovered.blocked_sources) == (65, 0, 1, 0)
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_blocks_file_changed_between_batches(indexer, monkeypatch):
     source = indexer.settings.vault_root / "sample.md"
@@ -211,6 +216,7 @@ async def test_embedding_text_backfill_blocks_file_changed_between_batches(index
     assert (summary.checked_points, summary.missing_points, summary.updated_points, summary.blocked_sources) == (65, 1, 64, 1)
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_blocks_sidecar_rewritten_during_parse(indexer, monkeypatch):
     import os
@@ -240,6 +246,7 @@ async def test_embedding_text_backfill_blocks_sidecar_rewritten_during_parse(ind
     assert records == before
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("replacement", ["foreign input", None, ""])
 async def test_embedding_text_backfill_keeps_concurrent_payload_value(indexer, monkeypatch, replacement):
@@ -264,6 +271,7 @@ async def test_embedding_text_backfill_keeps_concurrent_payload_value(indexer, m
     assert current.payload["embedding_text"] == replacement
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_embedding_text_backfill_failed_status_reports_verified_progress(indexer, monkeypatch):
     from qdrant_client import models
@@ -286,6 +294,7 @@ async def test_embedding_text_backfill_failed_status_reports_verified_progress(i
     assert (summary.checked_points, summary.missing_points, summary.updated_points, summary.blocked_sources) == (1, 0, 1, 0)
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_cancelled_generation_swap_records_partial_and_recovers(indexer, monkeypatch):
     import asyncio
@@ -439,6 +448,7 @@ async def async_fail(*args, **kwargs):
     fail()
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_unchanged_file_is_not_reembedded(indexer, monkeypatch):
     first = await indexer.sync()
@@ -451,6 +461,7 @@ async def test_unchanged_file_is_not_reembedded(indexer, monkeypatch):
     assert indexer.operation_log.index_status()["status"] == "completed"
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_modified_deleted_and_excluded_sources(indexer):
     await indexer.sync()
@@ -475,6 +486,7 @@ async def test_modified_deleted_and_excluded_sources(indexer):
     assert indexer.manifest.completed_files() == {}
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("stage", ["parse", "embed", "upload"])
 async def test_failed_update_preserves_previous_and_isolates_other_files(indexer, monkeypatch, stage):
@@ -511,6 +523,7 @@ async def test_failed_update_preserves_previous_and_isolates_other_files(indexer
     assert indexer.operation_log.index_status()["status"] == "partial"
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("sidecar", [False, True])
 async def test_metadata_changes_reindex_without_source_hash_change(indexer, sidecar):
@@ -536,6 +549,7 @@ async def test_metadata_changes_reindex_without_source_hash_change(indexer, side
     assert after.payload["metadata"]["security_level" if sidecar else "document_type"] == ("private" if sidecar else "experience")
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("configuration", ["schema", "dense", "bm25"])
 async def test_generation_changes_with_indexing_configuration(indexer, monkeypatch, configuration):
@@ -558,6 +572,7 @@ async def test_generation_changes_with_indexing_configuration(indexer, monkeypat
     assert before_hash == after_hash
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_recovers_crash_after_old_deletion_before_manifest_commit(indexer):
     await indexer.sync()
@@ -575,6 +590,7 @@ async def test_recovers_crash_after_old_deletion_before_manifest_commit(indexer)
     assert (await indexer.sync()).unchanged == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_failed_crash_recovery_defers_orphan_cleanup(indexer, monkeypatch):
     await indexer.sync()
@@ -588,6 +604,7 @@ async def test_failed_crash_recovery_defers_orphan_cleanup(indexer, monkeypatch)
     assert await points(indexer) == before
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_manifest_commit_failure_does_not_cleanup_uploaded_generation(indexer, monkeypatch):
     await indexer.sync()
@@ -602,6 +619,7 @@ async def test_manifest_commit_failure_does_not_cleanup_uploaded_generation(inde
     assert (await indexer.sync()).unchanged == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_no_text_pdf_is_skipped_but_corrupt_update_keeps_previous(indexer):
     from pypdf import PdfWriter
@@ -620,6 +638,7 @@ async def test_no_text_pdf_is_skipped_but_corrupt_update_keeps_previous(indexer)
     assert await points(indexer) == before
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_empty_source_deletes_previous_points_and_stays_unchanged(indexer):
     await indexer.sync()
@@ -630,6 +649,7 @@ async def test_empty_source_deletes_previous_points_and_stays_unchanged(indexer)
     assert (await indexer.sync()).unchanged == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_delete_failure_retains_manifest_for_retry(indexer, monkeypatch):
     await indexer.sync()
@@ -643,6 +663,7 @@ async def test_delete_failure_retains_manifest_for_retry(indexer, monkeypatch):
     assert (await indexer.sync()).deleted == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_source_change_during_parse_is_retried_without_overwriting_old_generation(indexer, monkeypatch):
     await indexer.sync()
@@ -659,6 +680,7 @@ async def test_source_change_during_parse_is_retried_without_overwriting_old_gen
     assert await points(indexer) == before
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_unchanged_sync_reads_no_source_bodies_and_only_inventory_pages(indexer, monkeypatch):
     from pathlib import Path
@@ -695,6 +717,7 @@ async def test_unchanged_sync_reads_no_source_bodies_and_only_inventory_pages(in
     assert requests == {"count": 0, "scroll": 3}
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_force_full_hash_detects_same_stat_content_change(indexer):
     import os
@@ -710,6 +733,7 @@ async def test_force_full_hash_detects_same_stat_content_change(indexer):
     assert "Modified" in (await points(indexer))[0].payload["document"]
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_legacy_manifest_hashes_once_then_caches_stat(indexer, monkeypatch):
     import sqlite3
@@ -731,6 +755,7 @@ async def test_legacy_manifest_hashes_once_then_caches_stat(indexer, monkeypatch
     assert len(calls) == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("corruption", ["missing", "extra", "missing_and_extra"])
 async def test_same_generation_missing_and_extra_ids_are_repaired(indexer, corruption):
@@ -752,6 +777,7 @@ async def test_same_generation_missing_and_extra_ids_are_repaired(indexer, corru
     assert (await indexer.sync()).unchanged == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("change_after_hash", [1, 2])
 async def test_stat_change_after_fingerprint_cannot_commit_stale_cache(indexer, monkeypatch, change_after_hash):
@@ -782,6 +808,7 @@ async def test_stat_change_after_fingerprint_cannot_commit_stale_cache(indexer, 
     assert (await indexer.sync()).changed == 1
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_parser_version_change_invalidates_stat_cache(indexer, monkeypatch):
     import knowledge_mcp.indexer as module
@@ -796,6 +823,7 @@ async def test_parser_version_change_invalidates_stat_cache(indexer, monkeypatch
     assert after.indexing_version != before.indexing_version
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, monkeypatch):
     import knowledge_mcp.indexer as module
@@ -849,6 +877,7 @@ async def test_schema_v2_reindexes_v1_generation_and_cleans_old_points(indexer, 
     assert "linked-target" not in current[0].payload["document"]
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 @pytest.mark.parametrize("field", ["code_blocks", "related_links_lines", "missing_code_blocks"])
 async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_mismatch(indexer, field):
@@ -901,6 +930,7 @@ async def test_embedding_text_backfill_blocks_code_blocks_or_related_links_misma
     assert summary.updated_points == 0
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_vault_config_indexing_sections_trigger_incremental_reindex(indexer):
     source = indexer.settings.vault_root / "sample.md"
@@ -946,6 +976,7 @@ async def test_vault_config_indexing_sections_trigger_incremental_reindex(indexe
     assert current[0].payload["embedding_text"] == "Sample\nOriginal source body"
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_retrieval_only_tuning_does_not_trigger_reindex(indexer, monkeypatch):
     assert (await indexer.sync()).added == 1
@@ -983,6 +1014,7 @@ async def test_retrieval_only_tuning_does_not_trigger_reindex(indexer, monkeypat
     assert indexer.manifest.completed_files()["sample.md"].indexing_version == before_entry.indexing_version
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_retrieval_bm25_change_reindexes_and_blocks_backfill(indexer):
     assert (await indexer.sync()).added == 1
@@ -1018,6 +1050,7 @@ async def test_retrieval_bm25_change_reindexes_and_blocks_backfill(indexer):
     assert after_entry.generation != before_entry.generation
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_custom_chunking_config_governs_chunk_count_during_sync(indexer):
     source = indexer.settings.vault_root / "sample.md"
@@ -1049,6 +1082,7 @@ async def test_custom_chunking_config_governs_chunk_count_during_sync(indexer):
     assert len(await points(indexer)) == len(expected) == 3
 
 
+@pytest.mark.qdrant
 @pytest.mark.anyio
 async def test_custom_sidecar_suffix_triggers_incremental_reindex(indexer):
     (indexer.settings.vault_root / "sample.md").unlink()

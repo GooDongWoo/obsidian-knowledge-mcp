@@ -15,6 +15,7 @@ from test_documents import WhitespaceTokenizer
 
 
 TEST_QDRANT_URL = os.environ.get("KNOWLEDGE_TEST_QDRANT_URL", Settings.DEFAULT_QDRANT_URL)
+pytestmark = pytest.mark.qdrant
 
 
 @pytest.fixture

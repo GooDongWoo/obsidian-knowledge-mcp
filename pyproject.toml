@@ -37,4 +37,5 @@ pythonpath = ["src"]
 markers = [
     "env_loading: test environment loading using a temporary .env",
     "real_models: opt-in model download/loading test (KNOWLEDGE_RUN_REAL_MODELS=1)",
+    "qdrant: test requiring a live localhost Qdrant server",
 ]
