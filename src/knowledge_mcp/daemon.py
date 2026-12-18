@@ -288,6 +288,8 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_PROJECT_ROOT"] = str(settings.project_root)
     env["KNOWLEDGE_COLLECTION"] = settings.collection_name
     env["KNOWLEDGE_DENSE_MODEL"] = settings.dense_model
+    env["KNOWLEDGE_RERANKER_MODEL"] = settings.reranker_model
+    env["KNOWLEDGE_QDRANT_URL"] = settings.qdrant_url
     env["KNOWLEDGE_INFERENCE_PRECISION"] = settings.inference_precision
     env["KNOWLEDGE_DAEMON_IDLE_TIMEOUT_MINUTES"] = str(settings.daemon_idle_timeout_minutes)
     env["KNOWLEDGE_DAEMON_BACKGROUND"] = "1"
