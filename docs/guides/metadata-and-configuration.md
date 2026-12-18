@@ -135,7 +135,7 @@ Private/Confidential/
 
 ### 4.4 The 6-Section Schema
 
-See [`.knowledge.yaml.example`](../.knowledge.yaml.example) for the full commented template.
+See [`.knowledge.yaml.example`](../../.knowledge.yaml.example) for the full commented template.
 
 #### 1) `discovery` (Source Extensions & File Size Limit)
 ```yaml
