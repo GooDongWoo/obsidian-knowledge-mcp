@@ -104,4 +104,4 @@ Antigravity --> Stdio Proxy C (~15 MB) --/       (1 shared copy of models: ~4.5 
 
 ## 6. Current Operational Commands
 
-For current cross-platform daemon commands (port `28765`, per-user OS services, direct CLI `find`/`status`/`sync`, and native Qdrant), see the [User & Operations Guide](user-guide.md).
+For current cross-platform daemon commands (port `28765`, per-user OS services, direct CLI `find`/`status`/`sync`, and native Qdrant), see the [User & Operations Guide](../guides/user-guide.md).

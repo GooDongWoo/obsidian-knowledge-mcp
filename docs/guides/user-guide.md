@@ -166,7 +166,7 @@ When `.knowledge.yaml` is omitted, neutral built-in defaults apply (`config_sour
 - **`auto`**: Uses `bfloat16` on CUDA GPUs with verified native BF16 support; uses `float32` on CPU. If CUDA is present without verifiable native BF16 support, embedding initialization fails fast (set `float32` explicitly). The reranker falls back once to CPU `float32` if CUDA initialization fails.
 - **`float32`**: Forces FP32 for both embedding and reranker models on CUDA and CPU.
 
-Because the effective embedding dtype is part of the index identity signature, changing dtype triggers a full reindex on the next sync. Preserve your existing collection and SQLite manifest and cut over to a new `KNOWLEDGE_COLLECTION`. Stop and restart the daemon to apply precision changes (`daemon start` on a running daemon does not reload settings). See the [BF16 Results & Cutover Runbook](2026-10-21-bf16-inference-results-and-runbook.md) before switching an existing production index.
+Because the effective embedding dtype is part of the index identity signature, changing dtype triggers a full reindex on the next sync. Preserve your existing collection and SQLite manifest and cut over to a new `KNOWLEDGE_COLLECTION`. Stop and restart the daemon to apply precision changes (`daemon start` on a running daemon does not reload settings). See the [BF16 Results & Cutover Runbook](../history/2026-10-21-bf16-inference-results-and-runbook.md) before switching an existing production index.
 
 ---
 
@@ -391,9 +391,11 @@ Always take Qdrant collection snapshots and read-only SQLite backups (`state.sql
 
 ## 9. Related Documentation
 
-- **[Architecture Decisions (ADRs)](architecture-decisions.md)**: Concise record of architectural choices and trade-offs.
+- **[Documentation Hub](../README.md)**: Complete documentation index across Guides, Reference, and History.
+- **[API & CLI Reference](../reference/api-and-cli.md)**: Full MCP tool schemas, REST endpoints, error envelopes, CLI flags, and exit codes.
+- **[Runtime, Precision & Privacy Reference](../reference/runtime-and-privacy.md)**: Resource guardrails, BF16 precision policy, reranker fallbacks, retention, and legacy upgrades.
+- **[Architecture Decisions (ADRs)](../history/architecture-decisions.md)**: Concise record of architectural choices and trade-offs.
 - **[Remote Access, Firewall & Security Guide](remote-access-and-security.md)**: Mesh VPN and Private LAN sharing, `.env.*.example` profiles, firewall rules, Bearer auth, `/dashboard`, and opt-in logging.
 - **[Qdrant Status & Diagnostics Guide](qdrant-status-and-diagnostics.md)**: Native Qdrant setup, snapshot/API restore, REST & SQLite diagnostics, and error codes.
 - **[Metadata & Configuration Guide](metadata-and-configuration.md)**: Frontmatter, sidecar YAML, `.knowledgeignore`, and the 6-section `.knowledge.yaml` schema.
-- **[Daemon Architecture & Resource Limits (2026-09-20)](2026-09-20-daemon-architecture-and-resource-limits.md)**: Root-cause analysis of multi-client memory contention.
-- **[Interactive Architecture Diagram](obsidian-knowledge-architecture.html)**: Standalone interactive architecture viewer.
+- **[Daemon Architecture & Resource Limits (2026-09-20)](../history/2026-09-20-daemon-architecture-and-resource-limits.md)**: Root-cause analysis of multi-client memory contention.

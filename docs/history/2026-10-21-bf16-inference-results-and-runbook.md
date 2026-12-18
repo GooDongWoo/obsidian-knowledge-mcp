@@ -97,7 +97,7 @@ Never overwrite an existing working index in place with `rebuild`. Cut over to a
 
 1. **Read Preflight:** Confirm your Vault path exists, is readable, and matches the `vault_id` stored in your existing collection's metadata (`uuid5(NAMESPACE_URL, str(Path(vault).resolve()).casefold())`). Confirm the target new collection does not yet exist.
 2. **Stop Consumers & Daemon:** Stop clients, auto-start services, and the daemon (`knowledge-mcp daemon stop`). Verify no daemon or writer holds the port or `index.lock`.
-3. **Consistent Backup:** With no active writers, take a Qdrant collection snapshot and a read-only SQLite backup (`state.sqlite3`) verified with `PRAGMA integrity_check == "ok"`. See [Qdrant Status & Diagnostics Guide](qdrant-status-and-diagnostics.md#native-qdrant-migration).
+3. **Consistent Backup:** With no active writers, take a Qdrant collection snapshot and a read-only SQLite backup (`state.sqlite3`) verified with `PRAGMA integrity_check == "ok"`. See [Qdrant Status & Diagnostics Guide](../guides/qdrant-status-and-diagnostics.md#native-qdrant-migration).
 4. **Full Index into the New Collection:** Set `KNOWLEDGE_INFERENCE_PRECISION=auto` and a new `KNOWLEDGE_COLLECTION` (e.g., `obsidian_knowledge_bf16_v2`), run CLI indexing to completion, and start the daemon only **after** the CLI process exits so model loads never overlap:
 
    - **Windows (PowerShell)**:
