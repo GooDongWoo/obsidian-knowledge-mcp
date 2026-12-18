@@ -1,7 +1,6 @@
 # ==============================================================================
 # Obsidian Knowledge MCP — Vault Configuration Template (.knowledge.yaml)
 # ==============================================================================
-# [English]
 # 1. Copy this file to `.knowledge.yaml` in your project root (git-ignored),
 #    or point `KNOWLEDGE_CONFIG_PATH` in `.env` to a custom YAML file.
 # 2. If `.knowledge.yaml` is absent (and `KNOWLEDGE_CONFIG_PATH` is unset),
@@ -14,46 +13,28 @@
 #    (`knowledge-mcp daemon stop` -> start) after editing this file.
 #    Changes to `discovery`, `types`, `markdown`, `metadata`, or `chunking`
 #    automatically trigger incremental reindexing on the next sync.
-#
-# [한국어]
-# 1. 이 파일을 프로젝트 루트의 `.knowledge.yaml`(git 추적 제외)로 복사하거나,
-#    `.env`의 `KNOWLEDGE_CONFIG_PATH`에 사용자 지정 YAML 경로를 설정하세요.
-# 2. `.knowledge.yaml`이 없고 `KNOWLEDGE_CONFIG_PATH`도 비어 있으면 아래 활성값과
-#    동일한 중립 기본값으로 정상 동작합니다.
-# 3. 생략한 섹션/키는 중립 기본값으로 자동 병합됩니다.
-# 4. 엄격 검증(Fail-Fast): YAML 문법 오류, 알 수 없는 키(오타), 잘못된 범위,
-#    잘못된 정규식, 잘못된 타임존이 있으면 기동 시 즉시 ValueError로 중단됩니다.
-# 5. 기동 시 1회 불변 로드됩니다(핫 리로드 없음). 수정 후에는 데몬을 중지 후
-#    재기동하세요(`knowledge-mcp daemon stop` 후 재시작).
-#    `discovery`/`types`/`markdown`/`metadata`/`chunking` 변경 시 다음 sync에서
-#    영향받은 문서가 자동 재색인됩니다.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 1. Source Discovery (문서 탐색 및 크기 제한)
+# 1. Source Discovery & Size Limits
 # ------------------------------------------------------------------------------
 discovery:
   # Supported extensions: non-empty subset of [".md", ".txt", ".pdf"]
-  # 색인 대상 확장자 (지원 파서 ".md", ".txt", ".pdf"의 비어 있지 않은 부분집합)
   extensions: [".md", ".txt", ".pdf"]
 
   # Max file size per source in MB (> 0, recommended: 10 - 100)
-  # 단일 파일 최대 크기 (MB, > 0, 권장: 10 ~ 100)
   max_file_size_mb: 30
 
 # ------------------------------------------------------------------------------
-# 2. Document Type Classification (문서 유형 자동 분류)
+# 2. Document Type Classification
 # ------------------------------------------------------------------------------
 types:
   # Fallback document_type when no rule matches (non-empty string)
-  # 매칭되는 규칙이 없을 때의 기본 document_type (비어 있지 않은 문자열)
   default: "other"
 
   # Ordered gitwildmatch path rules relative to Vault root (top-to-bottom first match).
   # Explicit Frontmatter/Sidecar `document_type` always takes precedence.
   # Note: Quote YAML 1.1 boolean-like type names if used (e.g., "on", "no").
-  # 볼트 루트 기준 gitwildmatch 경로 규칙 (위에서 아래로 첫 매칭 적용,
-  # Frontmatter/Sidecar의 명시적 document_type이 항상 최우선).
   rules: {}
   #
   # --- English Vault Example ---
@@ -71,29 +52,9 @@ types:
   #   meeting:
   #     paths:
   #       - "**/*meeting*"
-  #
-  # --- Korean Vault Example ---
-  # rules:
-  #   diary:
-  #     paths:
-  #       - "10_Daily/**"
-  #   project:
-  #     paths:
-  #       - "20_Projects/**"
-  #   brainstorming:
-  #     paths:
-  #       - "*브레인스토밍*"
-  #       - "*아이디어*"
-  #   award:
-  #     paths:
-  #       - "*수상*"
-  #       - "*상장*"
-  #   experience:
-  #     paths:
-  #       - "*경험*"
 
 # ------------------------------------------------------------------------------
-# 3. Markdown Parsing & Filtering (마크다운 코드 블록 및 연관 문서 섹션 제외)
+# 3. Markdown Parsing & Filtering
 # ------------------------------------------------------------------------------
 markdown:
   code_blocks:
@@ -102,37 +63,29 @@ markdown:
     #   "include_all"       - Keep all fenced code blocks in body text
     #   "exclude_languages" - Strip only fences matching `languages` below
     #   "include_languages" - Keep only fences matching `languages` below
-    # 펜스 코드 블록 필터링 모드 ("exclude_all" | "include_all" | "exclude_languages" | "include_languages")
     mode: "exclude_all"
 
     # Case-insensitive fence language tags for exclude_languages / include_languages
-    # exclude_languages / include_languages 모드에서 매칭할 언어 태그 목록 (대소문자 무시)
     languages: []
     # Example: languages: ["mermaid", "json", "sql"]
 
     # Keep a minimal 1-line heading chunk when a section only contains stripped code blocks
-    # 제외된 코드 블록만 있고 본문 산문이 없는 섹션에서 헤딩 1줄 최소 청크 보존 여부
     preserve_code_only_heading: true
 
   related_sections:
     # Exact normalized headings to exclude as link-only/navigation sections (empty = disabled)
-    # 정규화된 헤딩 제목과 정확 일치 시 제외할 연관 문서 섹션 목록 (비어 있으면 비활성)
     headings: []
 
     # Repeatedly strip leading section numbers like "1. " or "3.2 " during normalization
-    # 정규화 시 앞쪽 섹션 번호("1. ", "3.2 " 등) 반복 제거 여부
     strip_leading_numbers: true
 
     # Leading emoji/symbol prefixes to strip repeatedly (variation selector \ufe0f handled automatically)
-    # 정규화 시 앞쪽 장식 이모지·기호 목록 (변형 선택자 \ufe0f 자동 처리)
     strip_leading_prefixes: []
 
     # Case-insensitive trailing suffixes to strip repeatedly (e.g., "(Links)")
-    # 정규화 시 뒤쪽 보조 접미사 목록 (대소문자 무시, 예: "(Links)")
     strip_trailing_suffixes: []
 
     # (Advanced) Extra Python regexes matched with re.search against normalized or raw headings
-    # (고급) 정규화 또는 원문 헤딩에 re.search로 매칭할 추가 정규식 목록
     heading_patterns: []
     #
     # --- English Vault Example ---
@@ -146,48 +99,22 @@ markdown:
     # strip_leading_prefixes: ["🔗", "🧭", "📚"]
     # strip_trailing_suffixes: ["(Links)", "(Quick Links)"]
     # heading_patterns: ["^See\\s+Also$"]
-    #
-    # --- Korean Vault Example ---
-    # headings:
-    #   - "연결된 지식"
-    #   - "연결"
-    #   - "연결된 허브"
-    #   - "관련 기록 및 문서"
-    #   - "관련 기록"
-    #   - "관련 기록과 근거"
-    #   - "관련 문서"
-    #   - "관련 지식"
-    #   - "관련 경험"
-    #   - "관련 확장"
-    #   - "상위 및 관련 문서 바로가기"
-    #   - "시작 위치 및 관련 문서"
-    #   - "함께 읽기"
-    #   - "원기록"
-    #   - "원기록 링크"
-    #   - "출처와 연결"
-    #   - "근거와 연결"
-    #   - "기준 문서"
-    # strip_leading_numbers: true
-    # strip_leading_prefixes: ["🔗", "🧭", "📚", "🛑", "📊", "📝", "💼", "🎓"]
-    # strip_trailing_suffixes: ["(Links)", "(Quick Links)"]
 
 # ------------------------------------------------------------------------------
-# 4. Metadata, Security, Timezone & Dates (메타데이터 · 보안 · 타임존 · 날짜)
+# 4. Metadata, Security, Timezone & Dates
 # ------------------------------------------------------------------------------
 metadata:
   # Sidecar YAML suffix for .txt / .pdf files (must start with ".", no path separators)
-  # .txt / .pdf 파일용 Sidecar YAML 접미사 ("."으로 시작, 경로 구분자 금지)
   sidecar_suffix: ".meta.yaml"
 
   # Frontmatter/Sidecar key lookup order (string or non-empty priority list)
-  # Frontmatter/Sidecar 키 우선순위 매핑 (단일 문자열 또는 우선순위 리스트)
   fields:
     title: ["title"]
     document_type: ["document_type"]
     security: ["security"]
     created_at: ["created_at"]
     modified_at: ["modified_at"]
-    # Example with aliases (별칭 예시):
+    # Example with aliases:
     # title: ["title", "subject"]
     # document_type: ["document_type", "type", "category"]
     # security: ["security", "visibility"]
@@ -196,10 +123,8 @@ metadata:
 
   security:
     # Default when security field is omitted ("public" | "private")
-    # security 필드가 없을 때 기본값 ("public" | "private")
     default: "public"
     # Disjoint non-empty lists mapped to canonical "public" / "private" in Qdrant
-    # 표준값 "public" / "private"으로 정규화할 허용 문자열 목록 (서로 중복 불가)
     public_values: ["public"]
     private_values: ["private"]
     # Example:
@@ -207,68 +132,55 @@ metadata:
     # private_values: ["private", "confidential", "internal"]
 
   # Timezone for naive dates and search date filters:
-  #   "local" | "UTC" | "Z" | "+HH:MM" | "-HH:MM" | IANA name (e.g., "Asia/Seoul")
-  # 타임존 설정 ("local" | "UTC" | "Z" | "+09:00" | IANA 이름 예: "Asia/Seoul")
+  #   "local" | "UTC" | "Z" | "+HH:MM" | "-HH:MM" | IANA name
+  #   (e.g., "UTC", "America/New_York", "Europe/London", "Asia/Seoul")
   timezone: "local"
 
   # Ordered non-empty subset of ["frontmatter", "git", "filesystem"] without duplicates
-  # 날짜 추출 소스 우선순위 (["frontmatter", "git", "filesystem"] 중 중복 없는 비어 있지 않은 부분순열)
   date_sources: ["frontmatter", "git", "filesystem"]
 
 # ------------------------------------------------------------------------------
-# 5. Chunking & Embedding Prefix (토큰 청킹 및 임베딩 프리픽스)
+# 5. Chunking & Embedding Prefix
 # ------------------------------------------------------------------------------
 chunking:
-  # Maximum tokens per chunk (>= 1, recommended for BGE-m3-ko: 300 - 600)
-  # 청크 최대 토큰 수 (>= 1, 권장: 300 ~ 600)
+  # Maximum tokens per chunk (>= 1, recommended for BAAI/bge-m3: 300 - 600)
   max_tokens: 400
 
   # Token overlap between adjacent chunks (0 <= overlap_tokens < max_tokens, recommended: 10-20%)
-  # 인접 청크 간 겹침 토큰 수 (0 <= overlap_tokens < max_tokens, 권장: max_tokens의 10~20%)
   overlap_tokens: 60
 
   # Merge adjacent paragraphs sharing the same heading_path up to max_tokens (ignored for PDF)
-  # 동일 heading_path 내 인접 문단을 max_tokens 한도까지 병합 (PDF 제외)
   merge_same_heading: true
 
   embedding_prefix:
     # Prepend document title and/or heading path to embedding & reranker inputs
-    # 임베딩 및 리랭커 입력 상단에 제목/헤딩 경로 프리픽스 부착 여부
     enabled: true
     include_title: true
     include_headings: true
     # Separator between title/headings in prefix (empty string allowed)
-    # 프리픽스 요소 간 구분자 (빈 문자열 허용)
     heading_separator: " > "
 
 # ------------------------------------------------------------------------------
-# 6. Retrieval & BM25 (검색 · 융합 · 리랭킹 · BM25)
+# 6. Retrieval & BM25
 # ------------------------------------------------------------------------------
 # Note: Changing retrieval fields other than `bm25` does NOT trigger reindexing.
-# 참고: `bm25` 외 검색 파라미터 변경은 불필요한 문서 재색인을 유발하지 않습니다.
 retrieval:
   # First-stage candidates per branch (Dense and BM25 each, >= 1, recommended: 15 - 50)
-  # Dense / BM25 각 브랜치별 1차 후보 수 (>= 1, 권장: 15 ~ 50)
   prefetch_limit: 20
 
   # Maximum RRF-fused candidates passed to cross-encoder reranker (>= 1, recommended: 20 - 80)
-  # RRF 융합 후 리랭커로 전달할 후보 상한 (>= 1, 권장: 20 ~ 80)
   rerank_candidates: 40
 
   # Maximum chunks returned from the same document/source_path (>= 1, recommended: 1 - 4)
-  # 동일 문서(source_path)당 최대 반환 청크 수 (>= 1, 권장: 1 ~ 4)
   max_chunks_per_source: 2
 
   # Default and hard maximum `limit` for search tools/API/CLI (1 <= default_limit <= max_limit)
-  # 검색 시 limit 미지정 기본값 및 허용 최대치 (1 <= default_limit <= max_limit)
   default_limit: 8
   max_limit: 20
 
   # Qdrant built-in BM25 sparse tokenizer options (stored in collection schema metadata).
   # IMPORTANT: Changing `bm25` options requires creating a new KNOWLEDGE_COLLECTION
   # or rebuilding (`knowledge-mcp sync --rebuild` / `knowledge-mcp rebuild`) after restart.
-  # Qdrant 내장 BM25 토크나이저 옵션 (컬렉션 메타데이터에 기록됨).
-  # 주의: `bm25` 변경 시 재기동 후 새 KNOWLEDGE_COLLECTION 지정 또는 `--rebuild`가 필요합니다.
   bm25:
     tokenizer: "multilingual"
     language: "none"

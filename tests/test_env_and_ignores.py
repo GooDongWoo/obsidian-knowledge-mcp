@@ -131,7 +131,7 @@ def test_knowledgeignore_local(tmp_path, monkeypatch):
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_PROFILE_EXAMPLES = (".env.home.example", ".env.company.example", ".env.sub.example")
+_PROFILE_EXAMPLES = (".env.remote-vpn.example", ".env.remote-lan.example", ".env.sub.example")
 
 
 @pytest.mark.env_loading
@@ -144,26 +144,40 @@ def test_profile_env_examples_parse_cleanly(monkeypatch):
         assert template_path.is_file(), f"Missing template: {template_path}"
         return Settings.from_env("test-client", env_file=template_path)
 
-    home = _load(".env.home.example")
-    assert home.node_role == "main"
-    assert home.daemon_bind_host == "100.64.0.10"
-    assert home.daemon_port == 28765
-    assert home.allowed_hosts == ("100.64.0.10", "main-pc.tailnet-example.ts.net")
-    assert home.bind_retry_seconds == 60.0
-    assert home.bind_retry_interval == 2.0
-    assert home.query_log_enabled is False
-    assert home.error_trace_log_enabled is False
-    assert home.vault_root is not None
+    base = _load(".env.example")
+    assert base.node_role == "main"
+    assert base.dense_model == "BAAI/bge-m3"
+    assert base.reranker_model == "BAAI/bge-reranker-v2-m3"
+    assert base.collection_name == "obsidian_knowledge_v1"
+    assert base.qdrant_url == "http://127.0.0.1:26333"
+    assert base.vault_root is not None
 
-    company = _load(".env.company.example")
-    assert company.node_role == "main"
-    assert company.daemon_bind_host == "192.168.10.50"
-    assert company.daemon_port == 28765
-    assert company.allowed_hosts == ("192.168.10.50", "knowledge-server.corp.local")
-    assert company.bind_retry_seconds == 30.0
-    assert company.query_log_enabled is False
-    assert company.error_trace_log_enabled is False
-    assert company.vault_root is not None
+    remote_vpn = _load(".env.remote-vpn.example")
+    assert remote_vpn.node_role == "main"
+    assert remote_vpn.dense_model == "BAAI/bge-m3"
+    assert remote_vpn.reranker_model == "BAAI/bge-reranker-v2-m3"
+    assert remote_vpn.collection_name == "obsidian_knowledge_v1"
+    assert remote_vpn.daemon_bind_host == "100.64.0.10"
+    assert remote_vpn.daemon_port == 28765
+    assert remote_vpn.allowed_hosts == ("100.64.0.10", "main-node.vpn.example")
+    assert remote_vpn.bind_retry_seconds == 60.0
+    assert remote_vpn.bind_retry_interval == 2.0
+    assert remote_vpn.query_log_enabled is False
+    assert remote_vpn.error_trace_log_enabled is False
+    assert remote_vpn.vault_root is not None
+
+    remote_lan = _load(".env.remote-lan.example")
+    assert remote_lan.node_role == "main"
+    assert remote_lan.dense_model == "BAAI/bge-m3"
+    assert remote_lan.reranker_model == "BAAI/bge-reranker-v2-m3"
+    assert remote_lan.collection_name == "obsidian_knowledge_v1"
+    assert remote_lan.daemon_bind_host == "192.168.10.50"
+    assert remote_lan.daemon_port == 28765
+    assert remote_lan.allowed_hosts == ("192.168.10.50", "knowledge-server.lan.local")
+    assert remote_lan.bind_retry_seconds == 30.0
+    assert remote_lan.query_log_enabled is False
+    assert remote_lan.error_trace_log_enabled is False
+    assert remote_lan.vault_root is not None
 
     sub = _load(".env.sub.example")
     assert sub.node_role == "sub"
@@ -177,14 +191,14 @@ def test_gitignore_tracks_env_examples_and_ignores_real_profiles():
     import subprocess
 
     ignored = subprocess.run(
-        ["git", "check-ignore", ".env", ".env.home", ".env.company", ".env.sub"],
+        ["git", "check-ignore", ".env", ".env.remote-vpn", ".env.remote-lan", ".env.sub"],
         cwd=_REPO_ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
     assert ignored.returncode == 0
-    assert ignored.stdout.splitlines() == [".env", ".env.home", ".env.company", ".env.sub"]
+    assert ignored.stdout.splitlines() == [".env", ".env.remote-vpn", ".env.remote-lan", ".env.sub"]
 
     tracked_examples = subprocess.run(
         ["git", "check-ignore", ".env.example", *_PROFILE_EXAMPLES],

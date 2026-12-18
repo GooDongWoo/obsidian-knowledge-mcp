@@ -467,6 +467,22 @@ def test_indexing_fingerprint_scope_and_stability(tmp_path):
         assert mutated_cfg.indexing_fingerprint() != base_fp
 
 
+def test_knowledge_yaml_example_loads_cleanly_with_default_parity():
+    from dataclasses import replace
+    from knowledge_mcp.vault_config import VaultConfig, load_vault_config
+
+    repo_root = Path(__file__).resolve().parents[1]
+    example_path = repo_root / ".knowledge.yaml.example"
+    assert example_path.is_file()
+
+    cfg = load_vault_config(repo_root, config_path=example_path)
+    default_cfg = VaultConfig.default()
+
+    assert cfg.config_source == "custom_file"
+    assert replace(cfg, config_source="defaults") == default_cfg
+    assert cfg.indexing_fingerprint() == default_cfg.indexing_fingerprint()
+
+
 def test_vault_config_import_keeps_heavy_dependencies_out():
     subprocess.run(
         [
