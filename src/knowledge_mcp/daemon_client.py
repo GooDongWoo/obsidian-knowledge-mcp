@@ -61,13 +61,13 @@ def _resolve_base_url(host: str, port: int, base_url: str | None = None) -> str:
 
 def _remote_unreachable_error(resolved_base: str) -> DaemonNotRunningError:
     return DaemonNotRunningError(
-        f"Remote daemon at {resolved_base} is unreachable. Check Main PC power/daemon and Tailscale/LAN connectivity.",
+        f"Remote daemon at {resolved_base} is unreachable. Check host power/daemon status and network/VPN connectivity.",
         code="remote_daemon_unreachable",
     )
 
 
 def configure_console_utf8() -> None:
-    """Prevent CP949/Windows console encoding errors when printing Korean text."""
+    """Prevent CP949/Windows console encoding errors when printing non-ASCII text."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):

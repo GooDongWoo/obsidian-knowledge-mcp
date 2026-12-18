@@ -489,6 +489,9 @@ def test_remote_mode_never_auto_starts_and_raises_remote_unreachable(monkeypatch
     assert find_exc.value.exit_code == EXIT_DAEMON_NOT_RUNNING
     assert find_exc.value.code == "remote_daemon_unreachable"
     assert "http://100.64.0.10:28765" in str(find_exc.value)
+    assert "host power/daemon status and network/VPN connectivity" in str(find_exc.value)
+    assert "Main PC" not in str(find_exc.value)
+    assert "Tailscale" not in str(find_exc.value)
 
     with pytest.raises(DaemonNotRunningError) as sync_exc:
         sync_via_daemon(

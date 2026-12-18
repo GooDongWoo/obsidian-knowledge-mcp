@@ -162,6 +162,18 @@ async def test_connection_failure_after_index_failure_is_not_an_indexing_error(s
 
 
 @pytest.mark.anyio
+async def test_find_while_indexing_returns_english_tool_error(settings):
+    from fastmcp.exceptions import ToolError
+    from knowledge_mcp.server import create_application
+
+    application = create_application(settings, FakeStore(), OperationLog(settings.runtime_dir))
+    application.runtime_status = {"state": "indexing"}
+    with pytest.raises(ToolError) as exc:
+        await application.find(query="query")
+    assert str(exc.value) == "Index is indexing; retry shortly."
+
+
+@pytest.mark.anyio
 async def test_cached_status_refreshes_current_reranker_without_index_reads(settings, monkeypatch):
     from knowledge_mcp.server import create_application
     from knowledge_mcp.retrieval import MultiModelStore

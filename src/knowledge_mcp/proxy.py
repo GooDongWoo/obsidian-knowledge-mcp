@@ -34,16 +34,16 @@ from .config import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_RESTART_MESSAGE = (
-    "[Knowledge MCP] 데몬 서버가 꺼져 있어 즉시 재기동을 시작했습니다. "
-    "잠시 후(10~20초 뒤) 다시 시도해 주세요."
+    "[Knowledge MCP] The local daemon was not running, so a restart has been triggered. "
+    "Please retry in 10-20 seconds."
 )
 REMOTE_OFFLINE_MESSAGE = (
-    "[Knowledge MCP] 원격 메인 PC 데몬에 연결할 수 없습니다. "
-    "메인 PC 전원/데몬 상태 및 네트워크(Tailscale/LAN)를 확인해 주세요."
+    "[Knowledge MCP] Unable to reach the remote daemon. "
+    "Check host power/daemon status and network/VPN connectivity."
 )
 AUTH_FAILED_MESSAGE = (
-    "[Knowledge MCP] 메인 PC 데몬 인증에 실패했습니다 (401). "
-    "'knowledge-mcp login'을 실행하거나 KNOWLEDGE_API_TOKEN을 확인해 주세요."
+    "[Knowledge MCP] Remote daemon authentication failed (401). "
+    "Run 'knowledge-mcp login' or verify KNOWLEDGE_API_TOKEN."
 )
 
 _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -283,8 +283,10 @@ class _DaemonGuard(Middleware):
             if not self.remote_mode and not await self.alive():
                 self.restart()
             return ToolResult(
-                content=f"[Knowledge MCP] 요청 처리 시간 초과 ({self.timeout}초). "
-                        "데몬 서버가 응답하지 않습니다. 작업 완료 여부는 상태를 확인해 주세요.",
+                content=(
+                    f"[Knowledge MCP] Request timed out after {self.timeout}s. "
+                    "The daemon did not respond; check knowledge-index-status before retrying."
+                ),
                 is_error=True,
             )
         except Exception as error:
