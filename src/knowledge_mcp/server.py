@@ -57,7 +57,7 @@ class KnowledgeApplication:
         if self.runtime_status is not None:
             state = self.runtime_status["state"]
             if state == "indexing":
-                raise ToolError("Index is indexing; retry shortly. 인덱싱 중, 잠시 후 재시도하세요.")
+                raise ToolError("Index is indexing; retry shortly.")
             if self.store is None:
                 if state == "error":
                     raise ToolError("Initialization failed; inspect knowledge-index-status.")

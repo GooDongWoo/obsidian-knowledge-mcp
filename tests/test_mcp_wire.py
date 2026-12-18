@@ -87,7 +87,7 @@ async def test_slow_bootstrap_and_parser_keep_health_discovery_and_status_live(t
                     assert status["state"] == "indexing"
                     assert status["progress"]["test"]["total"] == 1
                     result = await client.call_tool("qdrant-find", {"query": "query"}, raise_on_error=False)
-                    assert result.is_error and "indexing" in result.content[0].text
+                    assert result.is_error and result.content[0].text == "Index is indexing; retry shortly."
                 parse_release.set()
                 with anyio.fail_after(3):
                     while (await client.call_tool("knowledge-index-status", {})).data["state"] != "ready":
@@ -376,10 +376,10 @@ async def test_stdio_proxy_session_failure_shares_restart_and_recovers(applicati
                         if mode == "auto":
                             pending.append(client.session.send_discover("2026-07-28"))
                         results = await asyncio.gather(*pending, return_exceptions=True)
-                        assert isinstance(results[0], MCPError) and "재기동" in str(results[0])
-                        assert results[1].is_error and "재기동" in results[1].content[0].text
+                        assert isinstance(results[0], MCPError) and "restart" in str(results[0])
+                        assert results[1].is_error and "restart" in results[1].content[0].text
                         if mode == "auto":
-                            assert isinstance(results[2], MCPError) and "재기동" in str(results[2])
+                            assert isinstance(results[2], MCPError) and "restart" in str(results[2])
                         while not restarts.exists():
                             await anyio.sleep(.01)
                         assert restarts.read_text().splitlines() == ["restart"]

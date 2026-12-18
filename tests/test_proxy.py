@@ -74,7 +74,7 @@ async def test_offline_daemon_returns_tool_error_and_starts_only_once(monkeypatc
                 while not calls:
                     await anyio.sleep(0.01)
             assert first.is_error and second.is_error
-            assert "재기동" in first.content[0].text
+            assert "restart has been triggered" in first.content[0].text
             assert len(calls) == 1
 
 
@@ -96,7 +96,8 @@ async def test_timeout_does_not_replay_call_or_poison_next_request(monkeypatch):
         async with Client(create_stdio_proxy(url, timeout=2.0)) as client:
             expired = await client.call_tool("slow", {"delay": 4.0}, raise_on_error=False)
             assert expired.is_error
-            assert "시간 초과" in expired.content[0].text
+            assert "timed out" in expired.content[0].text
+            assert "knowledge-index-status" in expired.content[0].text
             success = await client.call_tool("slow", {"delay": 0.0})
             assert success.data == "done"
             await anyio.sleep(4.05)
@@ -153,8 +154,8 @@ async def test_offline_list_discovery_and_call_share_restart_and_recover(monkeyp
                         await anyio.sleep(.01)
                 for error in results[:2]:
                     assert isinstance(error, MCPError)
-                    assert "재기동" in str(error)
-                assert results[2].is_error and "재기동" in results[2].content[0].text
+                    assert "restart" in str(error)
+                assert results[2].is_error and "restart" in results[2].content[0].text
                 assert len(restarts) == 1
                 alive = True
                 release.set()
@@ -185,9 +186,9 @@ async def test_backend_disappearing_after_health_probe_uses_restart_message(monk
         with anyio.fail_after(5):
             if method == "call":
                 result = await client.call_tool("echo", {}, raise_on_error=False)
-                assert result.is_error and "재기동" in result.content[0].text
+                assert result.is_error and "restart" in result.content[0].text
             else:
-                with pytest.raises(MCPError, match="재기동"):
+                with pytest.raises(MCPError, match="restart"):
                     if method == "list":
                         await client.list_tools()
                     else:
@@ -222,9 +223,9 @@ async def test_healthy_listener_with_failed_backend_session_returns_restart_erro
             with anyio.fail_after(5):
                 if method == "call":
                     result = await client.call_tool("echo", {}, raise_on_error=False)
-                    assert result.is_error and "재기동" in result.content[0].text
+                    assert result.is_error and "restart" in result.content[0].text
                 else:
-                    with pytest.raises(MCPError, match="재기동"):
+                    with pytest.raises(MCPError, match="restart"):
                         if method == "list":
                             await client.list_tools()
                         else:
@@ -263,11 +264,11 @@ async def test_healthy_backend_validation_and_tool_errors_do_not_restart(monkeyp
         async with Client(create_stdio_proxy(url), mode=mode) as client:
             await client.list_tools()
             invalid = await client.call_tool("echo", {"number": "bad"}, raise_on_error=False)
-            assert invalid.is_error and "재기동" not in invalid.content[0].text
+            assert invalid.is_error and "restart" not in invalid.content[0].text
             remote_invalid = await client.call_tool("echo", {"number": 0}, raise_on_error=False)
-            assert remote_invalid.is_error and "재기동" not in remote_invalid.content[0].text
+            assert remote_invalid.is_error and "restart" not in remote_invalid.content[0].text
             failure = await client.call_tool("echo", {"number": 1}, raise_on_error=False)
-            assert failure.is_error and "재기동" not in failure.content[0].text
+            assert failure.is_error and "restart" not in failure.content[0].text
             assert restarts == []
 
 
@@ -341,6 +342,9 @@ async def test_remote_mode_unreachable_never_spawns_daemon_and_returns_offline_m
                     await client.session.send_discover("2026-07-28")
             assert REMOTE_OFFLINE_MESSAGE in str(exc.value)
 
+    assert "Unable to reach the remote daemon." in REMOTE_OFFLINE_MESSAGE
+    assert "network/VPN connectivity" in REMOTE_OFFLINE_MESSAGE
+    assert "Main PC" not in REMOTE_OFFLINE_MESSAGE
     assert restarts == []
     assert probes
     assert all(p.get("base_url") == "http://100.64.0.10:28765" and p.get("timeout") == 1.5 for p in probes)
@@ -458,4 +462,5 @@ async def test_proxy_authenticated_wire_with_valid_missing_and_revoked_tokens(tm
             assert revoked_call.is_error
             assert revoked_call.content[0].text == AUTH_FAILED_MESSAGE
 
+    assert "Remote daemon authentication failed (401)." in AUTH_FAILED_MESSAGE
     assert restarts == []
