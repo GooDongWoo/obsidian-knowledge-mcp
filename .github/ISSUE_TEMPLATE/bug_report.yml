@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a reproducible bug or unexpected behavior in Obsidian Knowledge MCP
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please complete the sections below. **Redact any private Vault paths, hostnames, IP addresses, passwords, or API tokens before submitting.**
+        If you are reporting a security vulnerability, please use [SECURITY.md](https://github.com/GooDongWoo/obsidian-knowledge-mcp/blob/main/SECURITY.md) instead of a public issue.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of what went wrong.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: python_version
+    attributes:
+      label: Python Version
+      description: Output of `python --version` (e.g., 3.11.9, 3.12.8, 3.13.2).
+      placeholder: "3.12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: node_role
+    attributes:
+      label: Node Role (`KNOWLEDGE_NODE_ROLE`)
+      options:
+        - main
+        - sub
+    validations:
+      required: true
+
+  - type: input
+    id: models
+    attributes:
+      label: Embedding & Reranker Models
+      description: Configured `KNOWLEDGE_DENSE_MODEL` / `KNOWLEDGE_RERANKER_MODEL` and device (`cuda` or `cpu`), or `N/A` for `sub` nodes.
+      placeholder: "BAAI/bge-m3, BAAI/bge-reranker-v2-m3 (cuda)"
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact CLI commands, MCP client calls, or configuration steps to trigger the issue.
+      placeholder: |
+        1. Run `knowledge-mcp ...`
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: Describe what you expected to happen and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted `knowledge-mcp status` / Logs
+      description: Paste redacted output from `knowledge-mcp status` and relevant error messages. Remove any tokens, IPs, or personal paths.
+      render: text
+    validations:
+      required: false
