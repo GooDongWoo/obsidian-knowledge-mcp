@@ -162,16 +162,12 @@ def test_resource_settings_preserve_positional_calls_and_parse_env(tmp_path, mon
     values = {
         "KNOWLEDGE_EMBEDDING_BATCH_SIZE": "12", "KNOWLEDGE_RERANKER_BATCH_SIZE": "6",
         "KNOWLEDGE_CPU_THREADS": "2", "KNOWLEDGE_CUDA_MEMORY_FRACTION": "0.24",
-        "KNOWLEDGE_ONNX_GPU_MEM_LIMIT": "268435456",
-        "KNOWLEDGE_ONNX_ARENA_EXTEND_STRATEGY": "kSameAsRequested",
-        "KNOWLEDGE_ONNX_INTRA_OP_NUM_THREADS": "3",
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     configured = Settings.from_env("test")
     assert (configured.embedding_batch_size, configured.reranker_batch_size, configured.cpu_threads) == (12, 6, 2)
     assert configured.cuda_memory_fraction == .24
-    assert (configured.onnx_gpu_mem_limit, configured.onnx_arena_extend_strategy, configured.onnx_intra_op_num_threads) == (268435456, "kSameAsRequested", 3)
     positional = Settings(tmp_path / "vault", tmp_path / "runtime", Settings.DEFAULT_QDRANT_URL,
                           "test", Settings.DEFAULT_DENSE_MODEL, "test", tmp_path / "project")
     assert positional.project_root == tmp_path / "project"
@@ -181,8 +177,7 @@ def test_resource_settings_preserve_positional_calls_and_parse_env(tmp_path, mon
 @pytest.mark.parametrize("name,value", [
     ("embedding_batch_size", 0), ("embedding_batch_size", 257),
     ("reranker_batch_size", -1), ("cpu_threads", 0),
-    ("onnx_intra_op_num_threads", 0), ("onnx_gpu_mem_limit", 0),
-    ("onnx_arena_extend_strategy", "invalid"), ("cuda_memory_fraction", 0),
+    ("cuda_memory_fraction", 0),
     ("cuda_memory_fraction", 1.01), ("cuda_memory_fraction", float("nan")),
     ("embedding_batch_size", True), ("cpu_threads", 1.5),
 ])
@@ -225,20 +220,6 @@ def test_torch_resources_clamp_threads_and_set_cuda_budget_once(monkeypatch):
             future.result()
     assert calls.count(("threads", 2)) == 1
     assert calls.count(("fraction", .24)) == 1
-
-
-def test_onnx_runtime_preparation_preserves_torch_resource_settings(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-    from knowledge_mcp import embeddings
-    thread_count = [8]
-    monkeypatch.setattr(embeddings.os, "cpu_count", lambda: 8)
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
-        get_num_threads=lambda: thread_count[0], set_num_threads=lambda count: thread_count.__setitem__(0, count)))
-    monkeypatch.setattr(embeddings.ort, "preload_dlls", lambda: None)
-    embeddings.configure_torch_resources(2)
-    embeddings.prepare_cuda_runtime()
-    assert thread_count == [2]
 
 
 def test_cpu_only_resources_do_not_touch_cuda_allocator(monkeypatch):
@@ -292,12 +273,12 @@ def test_model_inference_is_serialized_across_embedding_and_reranker(monkeypatch
     from knowledge_mcp.embeddings import LocalSentenceTransformerProvider
     from knowledge_mcp.reranker import LocalReranker
     entered, release, attempted, predicted = (threading.Event() for _ in range(4))
-    provider = LocalSentenceTransformerProvider("dragonkue/BGE-m3-ko")
+    provider = LocalSentenceTransformerProvider("BAAI/bge-m3")
     def encode(*_, **__):
         entered.set()
         assert release.wait(5)
         return np.full((1, 1024), 1 / 32, dtype=np.float32)
-    provider._model = SimpleNamespace(encode=encode)
+    provider._model = SimpleNamespace(encode=encode, get_sentence_embedding_dimension=lambda: 1024)
     reranker = LocalReranker()
     reranker._model = SimpleNamespace(predict=lambda *_, **__: predicted.set() or torch.tensor([.2]))
     def score():
@@ -330,6 +311,8 @@ async def test_cli_dependencies_apply_selected_resource_settings(settings, monke
         tokenizer = object()
         def __init__(self, name, *, device=None, model_kwargs=None):
             pass
+        def get_sentence_embedding_dimension(self):
+            return 1024
         def encode(self, texts, *, batch_size, normalize_embeddings):
             calls.append(("embedding", batch_size))
             return np.full((len(texts), 1024), 1 / 32, dtype=np.float32)

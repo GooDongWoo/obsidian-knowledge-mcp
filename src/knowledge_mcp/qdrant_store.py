@@ -8,14 +8,13 @@ from uuid import NAMESPACE_URL, uuid5
 
 from qdrant_client import AsyncQdrantClient, models
 
-from .config import Settings
+from .config import Settings, normalize_local_qdrant_url
 from .documents import Chunk
 from .embedding_protocol import EmbeddingProvider
 from .search import SearchRequest, SearchResult, search_filter, usable_embedding_text
 from .vault_config import VaultConfig
 
 
-DENSE_SIZE = 1024
 BM25_OPTIONS = {"tokenizer": "multilingual", "language": "none"}
 PAYLOAD_INDEXES = {
     "source_path": models.PayloadSchemaType.KEYWORD,
@@ -50,14 +49,13 @@ class CollectionInventory:
 
 class KnowledgeStore:
     def __init__(self, settings: Settings, embedding_provider: EmbeddingProvider):
-        if settings.qdrant_url != Settings.DEFAULT_QDRANT_URL:
-            raise ValueError("Qdrant must use the configured localhost URL")
+        normalized_url = normalize_local_qdrant_url(settings.qdrant_url)
         self.settings = settings
         self.embedding_provider = embedding_provider
         self.vault_id = uuid5(NAMESPACE_URL, str(settings.vault_root.resolve()).casefold())
         # This client flag delegates Document inference to our localhost server.
-        # It does not select a cloud endpoint or perform local FastEmbed BM25.
-        self.client = AsyncQdrantClient(url=settings.qdrant_url, cloud_inference=True)
+        # It does not select a cloud endpoint or perform client-side BM25.
+        self.client = AsyncQdrantClient(url=normalized_url, cloud_inference=True)
 
     def _vault_config(self) -> VaultConfig:
         return self.settings.vault_config or VaultConfig.default()
@@ -70,11 +68,12 @@ class KnowledgeStore:
             "dense_model": self.settings.dense_model,
             "bm25_model": "qdrant/bm25", "bm25_options": bm25_options,
         }
-        if self.embedding_provider.get_vector_size() != DENSE_SIZE:
-            raise ValueError("Dense model requires 1024-dimensional embeddings")
+        vector_size = self.embedding_provider.get_vector_size()
+        if isinstance(vector_size, bool) or not isinstance(vector_size, int) or vector_size < 1:
+            raise ValueError(f"Dense model must report a positive integer vector dimension, got {vector_size!r}")
         if not await self.client.collection_exists(name):
             await self.client.create_collection(
-                name, vectors_config={"dense": models.VectorParams(size=DENSE_SIZE, distance=models.Distance.COSINE)},
+                name, vectors_config={"dense": models.VectorParams(size=vector_size, distance=models.Distance.COSINE)},
                 sparse_vectors_config={"bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)},
                 metadata=metadata,
             )
@@ -83,7 +82,7 @@ class KnowledgeStore:
         sparse = info.config.params.sparse_vectors
         if (
             not isinstance(vectors, dict) or set(vectors) != {"dense"}
-            or vectors["dense"].size != DENSE_SIZE or vectors["dense"].distance != models.Distance.COSINE
+            or vectors["dense"].size != vector_size or vectors["dense"].distance != models.Distance.COSINE
             or not sparse or set(sparse) != {"bm25"} or sparse["bm25"].modifier != models.Modifier.IDF
             or info.config.metadata != metadata
         ):
@@ -120,10 +119,13 @@ class KnowledgeStore:
         embeddings = await self.embedding_provider.embed_documents([c.embedding_text for c in chunks])
         if len(embeddings) != len(chunks):
             raise ValueError("embedding provider did not return every chunk")
+        vector_size = self.embedding_provider.get_vector_size()
+        if isinstance(vector_size, bool) or not isinstance(vector_size, int) or vector_size < 1:
+            raise ValueError(f"Dense model must report a positive integer vector dimension, got {vector_size!r}")
         bm25_options = self._vault_config().retrieval.bm25_options()
         points = []
         for chunk, dense in zip(chunks, embeddings):
-            if len(dense) != DENSE_SIZE:
+            if len(dense) != vector_size:
                 raise ValueError("embedding vector dimension mismatch")
             point_id = str(uuid5(self.vault_id, json.dumps([source_path, generation, chunk.chunk_index], ensure_ascii=False)))
             metadata = asdict(chunk)

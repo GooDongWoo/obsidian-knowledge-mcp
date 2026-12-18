@@ -1,10 +1,10 @@
-"""Lazy local Korean cross-encoder scoring."""
+"""Lazy local cross-encoder reranker (PyTorch CUDA/CPU)."""
 
 import asyncio
 import math
 import threading
 
-from .config import Settings
+from .config import DEFAULT_RERANKER_MODEL, Settings
 from .embeddings import _MODEL_INFERENCE_LOCK, configure_torch_resources
 from .inference_precision import model_dtype_kwargs, require_cuda_bf16, resolve_torch_precision
 from .search import SearchResult, usable_embedding_text
@@ -20,9 +20,15 @@ class RerankError(RuntimeError):
 
 
 class LocalReranker:
-    model_name = "dragonkue/bge-reranker-v2-m3-ko"
+    model_name = DEFAULT_RERANKER_MODEL
 
-    def __init__(self, *, settings: Settings | None = None):
+    def __init__(self, *, settings: Settings | None = None, model_name: str | None = None):
+        selected_model = model_name if model_name is not None else (
+            settings.reranker_model if settings is not None else DEFAULT_RERANKER_MODEL
+        )
+        if not isinstance(selected_model, str) or not selected_model.strip():
+            raise ValueError("reranker_model must be a non-empty string")
+        self.model_name = selected_model.strip()
         self.batch_size = settings.reranker_batch_size if settings else 8
         self.cpu_threads = settings.cpu_threads if settings else 4
         self.cuda_memory_fraction = settings.cuda_memory_fraction if settings else None

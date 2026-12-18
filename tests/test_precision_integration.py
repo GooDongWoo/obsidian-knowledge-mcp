@@ -192,6 +192,9 @@ async def test_warmup_tokenizer_and_first_request_share_one_precision_resolution
             entered.set()
             assert release.wait(5)
 
+        def get_sentence_embedding_dimension(self):
+            return 1024
+
         def encode(self, documents, **kwargs):
             return np.full((len(documents), 1024), 1 / 32, dtype=np.float32)
 

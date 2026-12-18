@@ -6,12 +6,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 from qdrant_client import models
 
+from .config import DEFAULT_DENSE_MODEL
+
 
 class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1)
-    embedding_model: Literal["dragonkue/BGE-m3-ko"] = "dragonkue/BGE-m3-ko"
+    embedding_model: str = Field(default=DEFAULT_DENSE_MODEL, min_length=1)
     rerank: bool = True
     document_type: list[str] | None = None
     file_type: list[str] | None = None
@@ -27,6 +29,9 @@ class SearchRequest(BaseModel):
         self.query = self.query.strip()
         if not self.query:
             raise ValueError("query must contain text")
+        self.embedding_model = self.embedding_model.strip()
+        if not self.embedding_model:
+            raise ValueError("embedding_model must contain text")
         raw_max = (info.context or {}).get("max_limit")
         max_limit = 20 if raw_max is None else raw_max
         if self.limit > max_limit:

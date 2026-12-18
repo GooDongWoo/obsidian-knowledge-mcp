@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -48,7 +48,7 @@ class KnowledgeApplication:
         modified_to: Any = None,
         include_private: bool = False,
         limit: int | None = None,
-        embedding_model: Literal["dragonkue/BGE-m3-ko"] | None = None,
+        embedding_model: str | None = None,
         rerank: bool = True,
         transport: str = "mcp",
     ) -> list[dict[str, Any]]:
@@ -288,7 +288,7 @@ def create_application(settings: Settings, store: Any = None, operation_log: Ope
         modified_to: str | None = None,
         include_private: bool = False,
         limit: int | None = default_limit,
-        embedding_model: Literal["dragonkue/BGE-m3-ko"] | None = None,
+        embedding_model: str | None = None,
         rerank: bool = True,
     ) -> list[dict[str, Any]]:
         results = await application.find(

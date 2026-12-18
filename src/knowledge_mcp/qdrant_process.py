@@ -9,7 +9,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
-from .config import Settings
+from .config import Settings, is_loopback_host
 from .service import spawn_detached
 from .state import index_lock
 
@@ -47,9 +47,9 @@ def _healthy(url: str) -> bool:
 def _start_native(settings: Settings):
     executable = settings.qdrant_executable or shutil.which("qdrant")
     if not executable or not Path(executable).is_absolute() or not Path(executable).is_file():
-        raise RuntimeError("Set KNOWLEDGE_QDRANT_EXECUTABLE to the absolute Qdrant 1.19.1 executable path, or put qdrant on PATH")
+        raise RuntimeError("Set KNOWLEDGE_QDRANT_EXECUTABLE to the absolute Qdrant executable path, or put qdrant on PATH")
     endpoint = urlsplit(settings.qdrant_url)
-    if endpoint.scheme != "http" or endpoint.hostname not in ("localhost", "127.0.0.1"):
+    if endpoint.scheme != "http" or not is_loopback_host(endpoint.hostname or ""):
         raise ValueError("Native Qdrant automatic start requires a local HTTP endpoint")
     port = endpoint.port or 26333
     storage = settings.qdrant_storage_dir.resolve()

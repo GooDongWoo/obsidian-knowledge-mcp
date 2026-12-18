@@ -1,6 +1,5 @@
 import pytest
 import sqlite3
-from fastembed.common.types import Device
 
 from knowledge_mcp.config import Settings
 from knowledge_mcp.search import SearchResult
@@ -8,7 +7,7 @@ from knowledge_mcp.state import OperationLog
 
 
 class FakeStore:
-    embedding_provider = type("Provider", (), {"device": Device.CPU})()
+    embedding_provider = type("Provider", (), {"device": "cpu"})()
 
     async def hybrid_search(self, request):
         return [SearchResult(
@@ -94,12 +93,12 @@ async def test_find_exposes_model_and_rerank_options(settings):
 
     store = RecordingStore()
     application = create_application(settings, store, OperationLog(settings.runtime_dir))
-    await application.find(query="검색", embedding_model="dragonkue/BGE-m3-ko", rerank=True)
-    assert store.request.embedding_model == "dragonkue/BGE-m3-ko"
+    await application.find(query="검색", embedding_model="sentence-transformers/all-MiniLM-L6-v2", rerank=True)
+    assert store.request.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
     assert store.request.rerank is True
     tool = next(tool for tool in await application.mcp.list_tools() if tool.name == "qdrant-find")
     assert "embedding_model" in tool.parameters["properties"]
-    assert "dragonkue/BGE-m3-ko" in str(tool.parameters["properties"]["embedding_model"])
+    assert "dragonkue/BGE-m3-ko" not in str(tool.parameters["properties"]["embedding_model"])
     assert "rerank" in tool.parameters["properties"]
 
 
@@ -119,18 +118,18 @@ async def test_status_reports_each_model_collection(settings):
         def __init__(self, collection):
             self.settings = type("Settings", (), {"collection_name": collection})()
 
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": Store("bge")})
+    store = MultiModelStore({"BAAI/bge-m3": Store("bge")})
     log = OperationLog(settings.runtime_dir)
     log.record_index(collection_name="bge", generation=None, added=1, changed=0, deleted=0)
     application = create_application(settings, store, log)
     result = await application.status()
-    assert result["models"]["dragonkue/BGE-m3-ko"]["point_count"] == 11
-    assert result["reranker"] == {"model": "dragonkue/bge-reranker-v2-m3-ko", "loaded": False, "device": None, "last_fallback": None,
+    assert result["models"]["BAAI/bge-m3"]["point_count"] == 11
+    assert result["reranker"] == {"model": "BAAI/bge-reranker-v2-m3", "loaded": False, "device": None, "last_fallback": None,
                                   "precision_policy": "auto", "effective_dtype": None}
     assert result["collection"] == "bge"
     assert result["point_count"] == 11
     assert result["status"] == "completed"
-    assert result["models"]["dragonkue/BGE-m3-ko"]["status"] == "completed"
+    assert result["models"]["BAAI/bge-m3"]["status"] == "completed"
 
 
 @pytest.mark.anyio
@@ -145,7 +144,7 @@ async def test_default_model_follows_settings(settings):
     store = RecordingStore()
     application = create_application(settings, store, OperationLog(settings.runtime_dir))
     await application.find(query="검색")
-    assert store.request.embedding_model == "dragonkue/BGE-m3-ko"
+    assert store.request.embedding_model == "BAAI/bge-m3"
 
 
 @pytest.mark.anyio

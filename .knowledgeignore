@@ -45,7 +45,6 @@ $RECYCLE.BIN/
 # MCP-specific additions
 # Runtime-generated files and this project
 .knowledge/
-00_System/knowledge-mcp/
 **/.venv/
 **/__pycache__/
 **/.pytest_cache/

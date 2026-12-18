@@ -107,7 +107,7 @@ async def test_tensor_reranking_scores_only_first_40_candidates(monkeypatch):
             return torch.arange(40, dtype=torch.bfloat16)
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
     candidates = [result(str(i), str(i), 1 / (i + 1)) for i in range(41)]
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore(candidates)})
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore(candidates)})
     found = await store.hybrid_search(SearchRequest(query="q", limit=3))
     assert [item.point_id for item in found] == ["39", "38", "37"]
     assert all(item.rerank_applied for item in found)
@@ -155,7 +155,7 @@ class CandidateStore:
 
 class FakeReranker:
     loaded = True
-    model_name = "dragonkue/bge-reranker-v2-m3-ko"
+    model_name = "BAAI/bge-reranker-v2-m3"
 
     async def rerank(self, query, candidates):
         return sorted(candidates, key=lambda candidate: candidate.point_id, reverse=True)
@@ -166,9 +166,18 @@ async def test_model_routes_request_to_selected_store():
     from knowledge_mcp.retrieval import MultiModelStore
 
     bge = CandidateStore([result("bge", "b", 0.2)])
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": bge})
+    store = MultiModelStore({"BAAI/bge-m3": bge})
     assert (await store.hybrid_search(SearchRequest(query="q", rerank=False)))[0].point_id == "bge"
     assert len(bge.requests) == 1
+
+
+@pytest.mark.anyio
+async def test_multimodel_store_raises_clean_value_error_for_unknown_embedding_model():
+    from knowledge_mcp.retrieval import MultiModelStore
+
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore([])})
+    with pytest.raises(ValueError, match="Unsupported embedding_model"):
+        await store.hybrid_search(SearchRequest(query="q", embedding_model="custom/unconfigured"))
 
 
 @pytest.mark.anyio
@@ -176,14 +185,37 @@ async def test_rerank_precedes_source_cap_and_limit():
     from knowledge_mcp.retrieval import MultiModelStore
 
     candidates = [result(str(i), "one", 1 / (i + 1)) for i in range(3)] + [result("z", "two", 0.1)]
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore(candidates)}, FakeReranker())
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore(candidates)}, FakeReranker())
     found = await store.hybrid_search(SearchRequest(query="q", rerank=True, limit=3))
     assert [item.point_id for item in found] == ["z", "2", "1"]
 
 
-def test_request_rejects_unknown_model():
+def test_request_accepts_custom_model_and_rejects_blank_model():
+    req = SearchRequest(query="q", embedding_model="  sentence-transformers/all-MiniLM-L6-v2  ")
+    assert req.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert SearchRequest(query="q").embedding_model == "BAAI/bge-m3"
     with pytest.raises(ValueError):
-        SearchRequest(query="q", embedding_model="unknown")
+        SearchRequest(query="q", embedding_model="")
+    with pytest.raises(ValueError, match="embedding_model"):
+        SearchRequest(query="q", embedding_model="   ")
+
+
+def test_reranker_resolves_default_settings_and_explicit_model_name(tmp_path):
+    from dataclasses import replace
+    from knowledge_mcp.config import Settings
+    from knowledge_mcp.reranker import LocalReranker
+
+    assert LocalReranker.model_name == "BAAI/bge-reranker-v2-m3"
+    assert LocalReranker().model_name == "BAAI/bge-reranker-v2-m3"
+
+    settings = replace(
+        Settings.from_paths(vault_root=tmp_path / "vault", project_root=tmp_path / "project"),
+        reranker_model="cross-encoder/ms-marco-MiniLM-L-6-v2",
+    )
+    assert LocalReranker(settings=settings).model_name == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert LocalReranker(settings=settings, model_name=" dragonkue/bge-reranker-v2-m3-ko ").model_name == "dragonkue/bge-reranker-v2-m3-ko"
+    with pytest.raises(ValueError):
+        LocalReranker(model_name="   ")
 
 
 def test_search_result_score_must_be_finite():
@@ -246,7 +278,7 @@ async def test_reranker_loads_on_first_use_and_replaces_rrf_scores(monkeypatch):
     assert [item.score for item in ranked] == pytest.approx([0.8, 0.2])
     assert reranker.loaded
     await reranker.rerank("q", [result("a", "one", 0.9), result("b", "two", 0.1)])
-    assert calls == [("dragonkue/bge-reranker-v2-m3-ko", "cuda", {"torch_dtype": "bfloat16"})]
+    assert calls == [("BAAI/bge-reranker-v2-m3", "cuda", {"torch_dtype": "bfloat16"})]
 
 
 @pytest.mark.anyio
@@ -287,7 +319,7 @@ async def test_reranker_rejects_non_finite_scores(monkeypatch):
 async def test_default_reranking_applies_before_source_limit():
     from knowledge_mcp.retrieval import MultiModelStore
 
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore([
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore([
         result("a", "one", .9), result("b", "two", .1)])}, FakeReranker())
     found = await store.hybrid_search(SearchRequest(query="q", limit=1))
     assert [item.point_id for item in found] == ["b"]
@@ -304,7 +336,7 @@ async def test_explicit_false_preserves_rrf_without_model_construction(monkeypat
         pytest.fail("explicit false loaded a reranker")
 
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=forbidden))
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore([result("a", "one", .9)])})
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore([result("a", "one", .9)])})
     found = await store.hybrid_search(SearchRequest(query="q", rerank=False))
     assert (found[0].score, found[0].rerank_requested, found[0].rerank_applied, found[0].rerank_error) == (.9, False, False, None)
     assert not store.reranker.loaded
@@ -332,7 +364,7 @@ async def test_device_selection_and_cpu_fallback_still_apply(monkeypatch, availa
     monkeypatch.setattr("torch.cuda.is_available", lambda: available)
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
     reranker = LocalReranker()
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore([result("a", "one", .9), result("b", "two", .1)])}, reranker)
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore([result("a", "one", .9), result("b", "two", .1)])}, reranker)
     found = await store.hybrid_search(SearchRequest(query="q"))
     assert [item.point_id for item in found] == ["b", "a"]
     assert all(item.rerank_applied and item.rerank_error is None for item in found)
@@ -369,7 +401,7 @@ async def test_failed_reranker_returns_unchanged_rrf_candidates(monkeypatch, fai
     monkeypatch.setattr("torch.cuda.is_available", lambda: True)
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
     candidates = [result("a", "one", .9), result("b", "two", .1)]
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore(candidates)})
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore(candidates)})
     found = await store.hybrid_search(SearchRequest(query="q"))
     assert [(item.point_id, item.score) for item in found] == [("a", .9), ("b", .1)]
     assert all(item.rerank_requested and not item.rerank_applied and item.rerank_error == code for item in found)
@@ -388,7 +420,7 @@ async def test_failed_reranker_returns_unchanged_rrf_candidates(monkeypatch, fai
 async def test_empty_candidates_do_not_apply_or_load_reranker():
     from knowledge_mcp.retrieval import MultiModelStore
 
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": CandidateStore([])})
+    store = MultiModelStore({"BAAI/bge-m3": CandidateStore([])})
     assert await store.hybrid_search(SearchRequest(query="q")) == []
     assert store.reranker.status["loaded"] is False
 
@@ -436,7 +468,7 @@ async def test_custom_rerank_candidates_and_max_chunks_per_source(monkeypatch):
     monkeypatch.setitem(sys.modules, "sentence_transformers", SimpleNamespace(CrossEncoder=CrossEncoder))
     candidates = [result(str(i), "one.md", 1 / (i + 1)) for i in range(8)]
     store = MultiModelStore(
-        {"dragonkue/BGE-m3-ko": CandidateStore(candidates)},
+        {"BAAI/bge-m3": CandidateStore(candidates)},
         retrieval_config=RetrievalConfig(rerank_candidates=5, max_chunks_per_source=3),
     )
     found = await store.hybrid_search(SearchRequest(query="q", limit=10))
@@ -444,7 +476,7 @@ async def test_custom_rerank_candidates_and_max_chunks_per_source(monkeypatch):
     assert [item.point_id for item in found] == ["4", "3", "2"]
 
     capped_store = MultiModelStore(
-        {"dragonkue/BGE-m3-ko": CandidateStore(candidates)},
+        {"BAAI/bge-m3": CandidateStore(candidates)},
         FakeReranker(),
         retrieval_config=RetrievalConfig(rerank_candidates=4, max_chunks_per_source=1),
     )
@@ -469,7 +501,7 @@ async def test_multimodel_store_derives_retrieval_config_from_store_settings(tmp
     candidate_store = CandidateStore([result(str(i), "one.md", 1 / (i + 1)) for i in range(5)])
     candidate_store.settings = settings
 
-    store = MultiModelStore({"dragonkue/BGE-m3-ko": candidate_store}, FakeReranker())
+    store = MultiModelStore({"BAAI/bge-m3": candidate_store}, FakeReranker())
     found = await store.hybrid_search(SearchRequest(query="q", limit=10))
     assert store.retrieval_config.rerank_candidates == 3
     assert store.retrieval_config.max_chunks_per_source == 1

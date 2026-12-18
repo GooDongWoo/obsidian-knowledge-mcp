@@ -3,12 +3,16 @@ from pathlib import Path
 import pytest
 
 from knowledge_mcp.config import (
+    DEFAULT_COLLECTION_NAME,
     DEFAULT_DAEMON_HOST,
     DEFAULT_DAEMON_PORT,
+    DEFAULT_DENSE_MODEL,
+    DEFAULT_RERANKER_MODEL,
     Settings,
     is_loopback_host,
     is_wildcard_host,
     normalize_daemon_base_url,
+    normalize_local_qdrant_url,
     parse_allowed_hosts,
     resolve_local_connect_host,
 )
@@ -16,17 +20,17 @@ from knowledge_mcp.vault_config import VaultConfig, load_vault_config
 
 
 def test_settings_resolve_vault_from_project(tmp_path, monkeypatch):
-    project = tmp_path / "00_System" / "knowledge-mcp"
+    project = tmp_path / "project"
     project.mkdir(parents=True)
     monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(tmp_path))
     monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
-    monkeypatch.setenv("KNOWLEDGE_QDRANT_URL", "http://127.0.0.1:6333")
     settings = Settings.from_env("codex")
     assert settings.vault_root == tmp_path.resolve()
-    assert settings.qdrant_url == Settings.DEFAULT_QDRANT_URL
-    assert settings.collection_name == "obsidian_knowledge_bge_m3_ko_v1"
+    assert settings.qdrant_url == Settings.DEFAULT_QDRANT_URL == "http://127.0.0.1:26333"
+    assert settings.collection_name == DEFAULT_COLLECTION_NAME == "obsidian_knowledge_v1"
     assert settings.runtime_dir == project.resolve() / ".knowledge"
-    assert settings.dense_model == "dragonkue/BGE-m3-ko"
+    assert settings.dense_model == DEFAULT_DENSE_MODEL == "BAAI/bge-m3"
+    assert settings.reranker_model == DEFAULT_RERANKER_MODEL == "BAAI/bge-reranker-v2-m3"
     assert settings.client_name == "codex"
     with pytest.raises(FrozenInstanceError):
         settings.client_name = "other"
@@ -40,16 +44,100 @@ def test_settings_reject_unsafe_runtime_overrides(tmp_path, monkeypatch):
         Settings.from_env("codex")
 
     monkeypatch.delenv("KNOWLEDGE_QDRANT_URL")
-    monkeypatch.setenv("KNOWLEDGE_DENSE_MODEL", "another-model")
+    monkeypatch.setenv("KNOWLEDGE_DENSE_MODEL", "   ")
     with pytest.raises(ValueError, match="KNOWLEDGE_DENSE_MODEL"):
         Settings.from_env("codex")
 
+    monkeypatch.delenv("KNOWLEDGE_DENSE_MODEL")
+    monkeypatch.setenv("KNOWLEDGE_RERANKER_MODEL", "   ")
+    with pytest.raises(ValueError, match="KNOWLEDGE_RERANKER_MODEL"):
+        Settings.from_env("codex")
 
-def test_settings_accept_bge_model(tmp_path, monkeypatch):
+
+def test_settings_accept_custom_and_legacy_models(tmp_path, monkeypatch):
     monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(tmp_path / "vault"))
     monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(tmp_path / "project"))
+
+    monkeypatch.setenv("KNOWLEDGE_DENSE_MODEL", " sentence-transformers/all-MiniLM-L6-v2 ")
+    monkeypatch.setenv("KNOWLEDGE_RERANKER_MODEL", " cross-encoder/ms-marco-MiniLM-L-6-v2 ")
+    monkeypatch.setenv("KNOWLEDGE_COLLECTION", "custom_minilm_v1")
+    custom = Settings.from_env("codex")
+    assert custom.dense_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert custom.reranker_model == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert custom.collection_name == "custom_minilm_v1"
+
+    # Legacy Korean profile remains valid without reindexing.
     monkeypatch.setenv("KNOWLEDGE_DENSE_MODEL", "dragonkue/BGE-m3-ko")
-    assert Settings.from_env("codex").dense_model == "dragonkue/BGE-m3-ko"
+    monkeypatch.setenv("KNOWLEDGE_RERANKER_MODEL", "dragonkue/bge-reranker-v2-m3-ko")
+    monkeypatch.setenv("KNOWLEDGE_COLLECTION", "obsidian_knowledge_bge_m3_ko_v1")
+    legacy = Settings.from_env("codex")
+    assert legacy.dense_model == "dragonkue/BGE-m3-ko"
+    assert legacy.reranker_model == "dragonkue/bge-reranker-v2-m3-ko"
+    assert legacy.collection_name == "obsidian_knowledge_bge_m3_ko_v1"
+
+
+def test_normalize_local_qdrant_url_allows_arbitrary_loopback_ports_and_rejects_unsafe():
+    assert normalize_local_qdrant_url("http://127.0.0.1:26333") == "http://127.0.0.1:26333"
+    assert normalize_local_qdrant_url("http://127.0.0.1:6333") == "http://127.0.0.1:6333"
+    assert normalize_local_qdrant_url("  HTTP://LocalHost:16333/  ") == "http://localhost:16333"
+    assert normalize_local_qdrant_url("http://[::1]:26333") == "http://[::1]:26333"
+
+    for bad in (
+        "",
+        "   ",
+        "https://127.0.0.1:26333",
+        "https://remote.example:26333",
+        "http://192.168.1.5:6333",
+        "http://0.0.0.0:26333",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65536",
+        "http://127.0.0.1:26333/api",
+        "http://127.0.0.1:26333?foo=1",
+        "http://127.0.0.1:26333#frag",
+        "http://user@127.0.0.1:26333",
+    ):
+        with pytest.raises(ValueError):
+            normalize_local_qdrant_url(bad)
+
+
+def test_settings_preserves_custom_loopback_qdrant_port_and_package_project_root_fallback(tmp_path, monkeypatch):
+    import knowledge_mcp.config as cfg
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(tmp_path / "project"))
+    monkeypatch.setenv("KNOWLEDGE_QDRANT_URL", "http://127.0.0.1:6333")
+    settings = Settings.from_env("codex")
+    assert settings.qdrant_url == "http://127.0.0.1:6333"
+
+    fallback = Settings(
+        vault_root=vault,
+        runtime_dir=tmp_path / "runtime",
+        qdrant_url="http://localhost:16333",
+        collection_name=DEFAULT_COLLECTION_NAME,
+        dense_model=DEFAULT_DENSE_MODEL,
+        client_name="codex",
+    )
+    assert fallback.project_root == Path(cfg.__file__).resolve().parents[2]
+    assert "00_System" not in str(fallback.project_root)
+    assert fallback.qdrant_url == "http://localhost:16333"
+    assert not hasattr(cfg, "DENSE_MODELS")
+    for removed_field in ("onnx_gpu_mem_limit", "onnx_arena_extend_strategy", "onnx_intra_op_num_threads"):
+        assert not hasattr(fallback, removed_field)
+
+
+def test_packaging_and_ignore_defaults_are_generalized():
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'license = "MIT"' in pyproject_text
+    assert "Local-first, privacy-preserving MCP server for hybrid semantic and BM25 search across Obsidian Vaults" in pyproject_text
+    for removed_dep in ("fastembed", "onnxruntime", "nvidia-cuda-runtime-cu12", "nvidia-cufft-cu12", "nvidia-cudnn-cu12"):
+        assert removed_dep not in pyproject_text
+
+    ignore_text = (repo_root / ".knowledgeignore").read_text(encoding="utf-8")
+    assert "00_System/knowledge-mcp/" not in ignore_text
 
 
 def test_settings_idle_timeout_defaults_to_zero_and_validates(tmp_path, monkeypatch):
