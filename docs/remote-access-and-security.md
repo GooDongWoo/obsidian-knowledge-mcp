@@ -1,254 +1,283 @@
-# 원격 데몬 공유 · 인증 · 방화벽 및 보안 운영 가이드
+# Remote Daemon Sharing, Authentication, Firewall & Security Guide
 
-이 문서는 `obsidian-knowledge-mcp`를 단일 PC(`127.0.0.1`)를 넘어 **여러 PC(예: 데스크톱 Main PC + 노트북 Sub PC)** 또는 **사내 폐쇄망 서버**에서 안전하게 공유하기 위한 운영·보안 매뉴얼입니다.
+This guide explains how to securely share a single `obsidian-knowledge-mcp` Main host across multiple client devices—either over an encrypted **Mesh VPN** (WireGuard, Tailscale, ZeroTier) or an isolated **Private LAN**—using the exact same binary.
 
 ---
 
-## 1. 단일 바이너리 아키텍처: 집(Tailscale) vs 사내(폐쇄망 LAN)
+## 1. Single-Binary Topology: Mesh VPN vs Private LAN
 
-`obsidian-knowledge-mcp` 코드베이스에는 **Tailscale SDK나 Tailscale 전용 분기가 전혀 없습니다.** Tailscale은 운영체제에 가상 네트워크 인터페이스(NIC)와 CGNAT IP(`100.64.0.0/10`)를 제공할 뿐이며, 집 환경과 사내 폐쇄망 환경 모두 **동일한 `knowledge-mcp` 바이너리와 `.env.*` 프로파일**만 바꿔 실행합니다.
+`obsidian-knowledge-mcp` has **zero VPN SDK or vendor-specific code dependencies**. A mesh VPN client simply provides an OS virtual network interface (NIC) IP (for example in `100.64.0.0/10` or a WireGuard subnet). Both Mesh VPN and Private LAN deployments use the identical `knowledge-mcp` binary and switch behavior solely through `.env.*` profiles.
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│ Main PC (KNOWLEDGE_NODE_ROLE=main)                                      │
-│  ├─ Obsidian Vault (.md/.txt/.pdf) + 로컬 Qdrant (127.0.0.1:26333)      │
-│  ├─ BGE-m3-ko 임베딩 & bge-reranker-v2-m3-ko 리랭커 (GPU/CPU)           │
-│  └─ HTTP Daemon (TCP 28765)                                             │
-│      ├─ HostOriginGuardMiddleware (Host 421 / 외부 Origin 403)          │
-│      ├─ _AuthMiddleware (Bearer 토큰 / HttpOnly 세션 쿠키 Fail-Closed)  │
-│      └─ /mcp, /api/*, /dashboard, /health                               │
-└──────────────────────────────────▲──────────────────────────────────────┘
-                                   │
-          ┌────────────────────────┴────────────────────────┐
-          │                                                 │
-[집 환경: Tailscale 가상 NIC]                     [사내 환경: 폐쇄망 LAN]
- • BIND_HOST = 100.64.0.10                        • BIND_HOST = 192.168.10.50
- • WireGuard 종단간 암호화                        • 사내 인트라넷/방화벽 격리
- • 공유기 포트포워딩 불필요                       • Tailscale 미설치 (외부망 차단)
-          ▲                                                 ▲
-          └────────────────────────┬────────────────────────┘
-                                   │
-┌──────────────────────────────────┴──────────────────────────────────────┐
-│ Sub PC (KNOWLEDGE_NODE_ROLE=sub)                                        │
-│  ├─ Vault / Qdrant / GPU / ML 모델 불필요                               │
-│  ├─ `knowledge-mcp login` 으로 발급받은 디바이스 Bearer 토큰 저장       │
-│  └─ `find`, `status`, `sync`, `serve` → Main PC로 즉시 프록시 (Fail-Fast)│
-└─────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Main Host (KNOWLEDGE_NODE_ROLE=main)                                      │
+│  ├─ Obsidian Vault (.md/.txt/.pdf) + Local Qdrant (127.0.0.1:26333)       │
+│  ├─ PyTorch Embedding & Cross-Encoder Reranker (GPU or CPU)               │
+│  └─ HTTP Daemon (TCP 28765)                                               │
+│      ├─ HostOriginGuardMiddleware (Host 421 / foreign Origin 403)         │
+│      ├─ _AuthMiddleware (Fail-Closed Bearer token / HttpOnly cookie)      │
+│      └─ /mcp, /api/*, /dashboard, /health                                 │
+└───────────────────────────────────▲───────────────────────────────────────┘
+                                    │
+           ┌────────────────────────┴────────────────────────┐
+           │                                                 │
+[Mesh VPN Virtual NIC]                            [Private / Intranet LAN]
+ • Profile: .env.remote-vpn                        • Profile: .env.remote-lan
+ • BIND_HOST = 100.64.0.10                         • BIND_HOST = 192.168.10.50
+ • WireGuard / Tailscale / ZeroTier tunnel         • Isolated LAN subnet & firewall
+ • No router port forwarding required              • No external network required
+           ▲                                                 ▲
+           └────────────────────────┬────────────────────────┘
+                                    │
+┌───────────────────────────────────┴───────────────────────────────────────┐
+│ Sub Client (KNOWLEDGE_NODE_ROLE=sub)                                      │
+│  ├─ No local Vault, Qdrant, GPU, or ML models required                    │
+│  ├─ Stores revocable per-device Bearer token in .knowledge/client-auth.json│
+│  └─ `find`, `status`, `sync`, `serve` proxy directly to Main (Fail-Fast)  │
+└───────────────────────────────────────────────────────────────────────────┘
 ```
 
-| 항목 | 집 환경 (`.env.home`) | 사내 환경 (`.env.company`) | 경량 Sub PC (`.env.sub`) |
+| Aspect | Mesh VPN (`.env.remote-vpn`) | Private LAN (`.env.remote-lan`) | Lightweight Sub Client (`.env.sub`) |
 | :--- | :--- | :--- | :--- |
 | **`KNOWLEDGE_NODE_ROLE`** | `main` | `main` | `sub` |
-| **네트워크 경로** | Tailscale 가상 NIC (`100.64.0.0/10`) | 사내 LAN 대역 (예: `192.168.10.0/24`) | Main PC URL로 HTTP/MCP 요청 |
-| **공유기 포트포워딩** | 불필요 | 불필요 | 해당 없음 |
-| **Tailscale 코드 의존성** | 없음 (OS 가상 NIC로만 취급) | 없음 | 없음 |
-| **필수 로컬 리소스** | Vault, Qdrant, Python/GPU | Vault, Qdrant, Python/GPU(또는 CPU) | `knowledge-mcp` CLI만 필요 (Vault/Qdrant/GPU 불필요) |
-| **부팅 시 NIC 바인드 재시도** | `60`초 권장 (Tailscale 서비스 기동 대기) | `30`초 권장 | 해당 없음 |
+| **Network Path** | Mesh VPN virtual NIC (e.g., `100.64.0.0/10`) | Private LAN subnet (e.g., `192.168.10.0/24`) | HTTP/MCP requests to Main URL |
+| **Router Port Forwarding** | Not required | Not required | N/A |
+| **VPN Code Dependency** | None (standard OS NIC IP) | None | None |
+| **Local Resources Needed** | Vault, Qdrant, Python + PyTorch (GPU/CPU) | Vault, Qdrant, Python + PyTorch (GPU/CPU) | `knowledge-mcp` CLI only (no Vault/Qdrant/GPU) |
+| **Boot-Time NIC Bind Retry** | `60`s recommended (wait for VPN virtual NIC) | `30`s recommended | N/A |
 
 ---
 
-## 2. 환경 프로파일(`.env.*`) 사용법 및 자동 시작(`--on-logon`)
+## 2. Environment Profiles (`.env.*`) & OS Service Registration
 
-저장소 루트에는 복사해서 바로 쓸 수 있는 템플릿이 제공됩니다. 실제 비밀번호·토큰·개인 경로를 담는 `.env.home`, `.env.company`, `.env.sub` 파일은 `.gitignore`에 의해 Git 추적에서 자동 제외됩니다.
+Copy-ready templates live in the repository root. The active profile files (`.env.remote-vpn`, `.env.remote-lan`, `.env.sub`) are git-ignored so paths, IPs, and tokens are never committed:
 
-- `.env.home.example` → `.env.home` (집 Main PC용)
-- `.env.company.example` → `.env.company` (사내 Main 서버용)
-- `.env.sub.example` → `.env.sub` (Sub PC / 노트북용)
+- `.env.remote-vpn.example` → `.env.remote-vpn` (Main host over Mesh VPN)
+- `.env.remote-lan.example` → `.env.remote-lan` (Main host on a Private LAN)
+- `.env.sub.example` → `.env.sub` (Remote Sub client / laptop)
 
-### 2.1 프로파일 지정 방법 (2가지)
+### 2.1 Selecting a Profile
 
-1. **`--env-file` CLI 옵션(권장)**:
-   ```powershell
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon start
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub find "프로젝트 회고" --text
-   ```
-2. **`KNOWLEDGE_ENV_FILE` 환경변수**:
-   ```powershell
-   $env:KNOWLEDGE_ENV_FILE = "C:\Path\To\obsidian-knowledge-mcp\.env.home"
-   .\.venv\Scripts\knowledge-mcp.exe daemon status
-   ```
+1. **`--env-file` CLI flag (recommended)**:
+   - **Windows (PowerShell)**:
+     ```powershell
+     .\.venv\Scripts\knowledge-mcp.exe --env-file .env.remote-vpn daemon start
+     .\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub find "architecture review" --text
+     ```
+   - **Linux / macOS (bash)**:
+     ```bash
+     ./.venv/bin/knowledge-mcp --env-file .env.remote-vpn daemon start
+     ./.venv/bin/knowledge-mcp --env-file .env.sub find "architecture review" --text
+     ```
+2. **`KNOWLEDGE_ENV_FILE` environment variable**:
+   - **Windows (PowerShell)**:
+     ```powershell
+     $env:KNOWLEDGE_ENV_FILE = "C:\Path\To\obsidian-knowledge-mcp\.env.remote-vpn"
+     .\.venv\Scripts\knowledge-mcp.exe daemon status
+     ```
+   - **Linux / macOS (bash)**:
+     ```bash
+     export KNOWLEDGE_ENV_FILE="/path/to/obsidian-knowledge-mcp/.env.remote-vpn"
+     ./.venv/bin/knowledge-mcp daemon status
+     ```
 
-### 2.2 OS 사용자 서비스 등록 시 `--env-file` 보존
+### 2.2 Preserving `--env-file` in Per-User OS Services
 
-`--env-file`을 지정하여 `daemon install`을 실행하면, **Windows 작업 스케줄러**(`ObsidianKnowledgeDaemon`), **Linux `systemd --user`**, **macOS `launchd`**에 절대 경로로 해석된 `--env-file` 인자가 함께 등록됩니다. 백그라운드 자식 프로세스에도 `KNOWLEDGE_ENV_FILE`이 상속됩니다.
+Passing `--env-file` to `daemon install` bakes the resolved absolute profile path into the registered **Windows Task Scheduler** task, **Linux `systemd --user`** unit, or **macOS `launchd`** LaunchAgent and forwards `KNOWLEDGE_ENV_FILE` to child processes:
 
-```powershell
-# 집 Main PC 부팅/로그인 시 .env.home 프로파일로 자동 시작 등록
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon install --on-logon
+```bash
+# Auto-start the Main host at login using the Mesh VPN profile
+knowledge-mcp --env-file .env.remote-vpn daemon install --on-logon
 
-# 등록 상태 확인 및 해제
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon status
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon uninstall
+# Inspect or remove the service
+knowledge-mcp --env-file .env.remote-vpn daemon status
+knowledge-mcp --env-file .env.remote-vpn daemon uninstall
 ```
 
 ---
 
-## 3. 부팅 시 NIC 바인드 재시도 (`KNOWLEDGE_BIND_RETRY_SECONDS`)
+## 3. Boot-Time NIC Bind Retry (`KNOWLEDGE_BIND_RETRY_SECONDS`)
 
-Tailscale 가상 NIC나 사내 DHCP/LAN 인터페이스는 OS 로그인 직후 몇 초~수십 초 늦게 IP가 할당될 수 있습니다.
+Virtual mesh VPN adapters and DHCP LAN interfaces often acquire their IP address several seconds after OS boot or user logon.
 
-- `KNOWLEDGE_DAEMON_BIND_HOST`가 루프백(`127.0.0.1`, `localhost`, `::1`)이나 와일드카드(`0.0.0.0`, `::`)가 아닌 **특정 NIC IP**일 때, 데몬은 리스너 기동 전 `wait_for_bind_address()`로 바인드 가능 여부를 확인합니다.
-- **`EADDRNOTAVAIL` / Windows `WSAEADDRNOTAVAIL` (`10049`)**: NIC IP가 아직 준비되지 않은 상태이므로 `KNOWLEDGE_BIND_RETRY_INTERVAL`(기본 `2.0`초) 간격으로 최대 `KNOWLEDGE_BIND_RETRY_SECONDS`(기본 `60`초)까지 재시도합니다. 대기 중 `daemon.log`에는 이벤트 코드 `daemon_bind_waiting`이 기록됩니다.
-- **`EADDRINUSE` (포트 충돌)**: 이미 다른 프로세스가 포트 `28765`를 점유 중이면 재시도하지 않고 **즉시 실패(Fail-Fast)** 합니다.
+- When `KNOWLEDGE_DAEMON_BIND_HOST` is a specific non-loopback, non-wildcard IP (such as `100.64.0.10` or `192.168.10.50`), the daemon runs `wait_for_bind_address()` before starting the HTTP listener.
+- **`EADDRNOTAVAIL` / Windows `WSAEADDRNOTAVAIL` (`10049`)**: Retries every `KNOWLEDGE_BIND_RETRY_INTERVAL` seconds (default `2.0`) up to `KNOWLEDGE_BIND_RETRY_SECONDS` (default `60`), emitting `daemon_bind_waiting` in `daemon.log`.
+- **`EADDRINUSE` (port conflict)**: Fails immediately without retrying.
 
 ---
 
-## 4. Windows 방화벽 설정 가이드 (`0.0.0.0` 바인드 및 광범위 허용 규칙 점검)
+## 4. Host Firewall Configuration (Windows & Linux)
 
-특정 NIC IP(`100.64.0.10` 또는 `192.168.10.50`)에 직접 바인드하는 것이 1차 방어선이지만, **`0.0.0.0`에 바인드하거나** Windows가 Python 실행 시 자동으로 만든 광범위 허용 규칙이 남아 있는 경우를 대비해 반드시 방화벽 규칙을 점검해야 합니다.
+Binding directly to your VPN or private LAN IP (`100.64.0.10` or `192.168.10.50`) is your first layer of isolation. Always enforce host firewall rules as well—especially if you bind `0.0.0.0` or if your OS created broad application allow rules.
+
+### 4.1 Windows Firewall (Administrator PowerShell)
 
 > [!WARNING]
-> **Windows `python.exe` / `pythonw.exe` 자동 허용 규칙 주의**
-> Windows Defender 방화벽 팝업에서 "액세스 허용"을 누르면 **모든 포트·모든 원격 IP**를 여는 `python.exe` 인바운드 규칙이 자동 생성될 수 있습니다. 데몬을 비루프백으로 열기 전에 기존 규칙을 반드시 확인하고, 불필요하게 광범위한 `Allow` 규칙은 비활성화/삭제하세요.
-
-### 4.1 기존 포트 28765 및 Python 인바운드 규칙 점검
-
-관리자 권한 PowerShell에서 실행합니다:
+> **Audit auto-generated `python.exe` / `pythonw.exe` rules**
+> Clicking "Allow access" on a Windows Defender Firewall prompt can create an inbound rule allowing `python.exe` on **all ports and all remote IPs**. Inspect and remove overly broad `Allow` rules before exposing the daemon on non-loopback interfaces.
 
 ```powershell
-# 1) TCP 28765 포트를 대상으로 하는 기존 방화벽 규칙 조회
+# 1) Inspect existing rules targeting TCP port 28765
 Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -eq '28765' } | Get-NetFirewallRule |
   Format-Table Name, DisplayName, Enabled, Direction, Action, Profile
 
-# 2) python.exe / pythonw.exe 에 대한 자동 생성 인바운드 허용 규칙 조회
+# 2) Inspect inbound Allow rules for python.exe / pythonw.exe
 Get-NetFirewallApplicationFilter | Where-Object { $_.Program -like '*python*' } | Get-NetFirewallRule |
   Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } |
   Format-Table Name, DisplayName, Enabled, Profile
 ```
 
-### 4.2 집 환경: Tailscale CGNAT(`100.64.0.0/10`)만 허용
+- **Mesh VPN (example: CGNAT `100.64.0.0/10` range only, no router port forwarding)**:
+  ```powershell
+  New-NetFirewallRule `
+    -DisplayName "Obsidian Knowledge MCP (Mesh VPN Only)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort 28765 `
+    -RemoteAddress 100.64.0.0/10 `
+    -Profile Any
+  ```
+- **Private LAN (example: `192.168.10.0/24` on `Private,Domain` profiles only)**:
+  ```powershell
+  New-NetFirewallRule `
+    -DisplayName "Obsidian Knowledge MCP (Private LAN Only)" `
+    -Direction Inbound `
+    -Action Allow `
+    -Protocol TCP `
+    -LocalPort 28765 `
+    -RemoteAddress 192.168.10.0/24 `
+    -Profile Private,Domain
+  ```
 
-공유기 포트포워딩은 열지 않으며, Tailscale 대역에서만 TCP `28765` 인바운드를 허용합니다:
+### 4.2 Linux Firewall (`ufw`)
 
-```powershell
-New-NetFirewallRule `
-  -DisplayName "Obsidian Knowledge MCP (Tailscale Only)" `
-  -Direction Inbound `
-  -Action Allow `
-  -Protocol TCP `
-  -LocalPort 28765 `
-  -RemoteAddress 100.64.0.0/10 `
-  -Profile Any
-```
+Ensure TCP port `28765` is reachable only from your trusted VPN interface/CIDR or private LAN subnet (and keep Qdrant port `26333` loopback-only):
 
-### 4.3 사내 환경: 사내 LAN 서브넷만 허용
+```bash
+# Mesh VPN example (allow only WireGuard/Tailscale/ZeroTier subnet or interface)
+sudo ufw allow from 100.64.0.0/10 to any port 28765 proto tcp comment "Obsidian Knowledge MCP (Mesh VPN)"
+# Or restrict by VPN interface name (e.g., wg0 or tailscale0):
+# sudo ufw allow in on wg0 to any port 28765 proto tcp comment "Obsidian Knowledge MCP (wg0)"
 
-사내 서버가 속한 내부 서브넷(예: `192.168.10.0/24`)과 `Private,Domain` 프로필에서만 접근을 허용합니다 (`Public` 프로필 차단):
+# Private LAN example (allow only your trusted LAN subnet)
+sudo ufw allow from 192.168.10.0/24 to any port 28765 proto tcp comment "Obsidian Knowledge MCP (Private LAN)"
 
-```powershell
-New-NetFirewallRule `
-  -DisplayName "Obsidian Knowledge MCP (Company LAN Only)" `
-  -Direction Inbound `
-  -Action Allow `
-  -Protocol TCP `
-  -LocalPort 28765 `
-  -RemoteAddress 192.168.10.0/24 `
-  -Profile Private,Domain
+# Verify active rules
+sudo ufw status numbered
 ```
 
 ---
 
-## 5. 인증 및 웹 대시보드(`/dashboard`) 수명주기
+## 5. Authentication & Built-In Web Dashboard (`/dashboard`)
 
-### 5.1 Fail-Closed 인증 정책
+### 5.1 Fail-Closed Authentication Policy
+- When binding to any non-loopback address (`KNOWLEDGE_DAEMON_BIND_HOST` other than `127.0.0.1` / `localhost` / `::1`), the daemon **refuses to start** unless password auth (`knowledge-mcp auth set-password`), an active issued token, or `KNOWLEDGE_API_TOKEN` is configured.
+- Every endpoint except `/health` (minimal status), `/dashboard` (login HTML shell), `/api/auth/login`, and `/api/auth/logout` requires authentication:
+  - `/mcp` requires a valid **Bearer token** (or loopback with auth disabled).
+  - `/api/*` accepts either a **Bearer token** or a signed `HttpOnly; SameSite=Strict` session cookie (`kmcp_session`).
+  - Unauthenticated requests receive HTTP `401 Unauthorized` (`www-authenticate: Bearer`).
+- `POST /api/auth/login` enforces per-IP rate limiting (5 consecutive failures → 60-second lockout, HTTP `429 rate_limited` with `Retry-After`).
 
-- 데몬이 `127.0.0.1`/`localhost`/`::1`이 아닌 주소에 바인드할 때는 **비밀번호(`auth set-password`) 또는 `KNOWLEDGE_API_TOKEN`이 설정되어 있지 않으면 기동 자체를 거부**합니다.
-- `/health`, `/dashboard`(HTML 로그인 UI), `/api/auth/login`, `/api/auth/logout`을 제외한 모든 경로는 인증이 필요하며(`/mcp`는 유효한 **Bearer 토큰**, `/api/*`는 **Bearer 토큰** 또는 **서명된 세션 쿠키** 허용), 미인증 요청에는 HTTP `401 Unauthorized`(`www-authenticate: Bearer`)를 반환합니다.
-- `/api/auth/login`에는 IP 기반 레이트 리미터(연속 실패 시 `429 rate_limited` + `Retry-After`)가 적용됩니다.
+### 5.2 Main Host Setup & Token Management
 
-### 5.2 Main PC 초기 설정 및 토큰 관리
+- **Windows (PowerShell)**:
+  ```powershell
+  # 1) Set admin password (stored as stdlib scrypt hash + issues local-main Bearer token)
+  .\.venv\Scripts\knowledge-mcp.exe --env-file .env.remote-vpn auth set-password
 
-```powershell
-# 1) 관리자 비밀번호 설정 (scrypt 해시 저장 + local-main Bearer 토큰 자동 발급)
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home auth set-password
+  # 2) Start the background daemon
+  .\.venv\Scripts\knowledge-mcp.exe --env-file .env.remote-vpn daemon start
 
-# 2) 백그라운드 데몬 시작 (비루프백 바인드 + 인증 활성화)
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon start
+  # 3) List or revoke issued per-device tokens
+  .\.venv\Scripts\knowledge-mcp.exe --env-file .env.remote-vpn auth tokens
+  .\.venv\Scripts\knowledge-mcp.exe --env-file .env.remote-vpn auth revoke <token_id>
+  ```
+- **Linux / macOS (bash)**:
+  ```bash
+  ./.venv/bin/knowledge-mcp --env-file .env.remote-vpn auth set-password
+  ./.venv/bin/knowledge-mcp --env-file .env.remote-vpn daemon start
+  ./.venv/bin/knowledge-mcp --env-file .env.remote-vpn auth tokens
+  ./.venv/bin/knowledge-mcp --env-file .env.remote-vpn auth revoke <token_id>
+  ```
 
-# 3) 발급된 디바이스 토큰 목록 조회 및 개별 폐기
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home auth tokens
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.home auth revoke <token_id>
+### 5.3 Sub Client Login, CLI & MCP Usage
+
+In `KNOWLEDGE_NODE_ROLE=sub` mode, no local Vault, Qdrant, GPU, or ML models are needed. Main-only commands (`daemon`, `index`, `rebuild`, `backfill-embedding-text`, `auth`) are blocked to prevent accidental local state creation.
+
+```bash
+# 1) One-time login (issues a unique 32-byte Bearer token saved in .knowledge/client-auth.json)
+knowledge-mcp --env-file .env.sub login --label travel-laptop
+# Or specify the Main URL directly:
+# knowledge-mcp login http://100.64.0.10:28765 --label travel-laptop
+
+# 2) Query, inspect, or sync the remote Main daemon
+knowledge-mcp --env-file .env.sub find "deployment checklist" --text
+knowledge-mcp --env-file .env.sub status --text
+knowledge-mcp --env-file .env.sub sync
+
+# 3) Log out (removes stored credential for that URL from .knowledge/client-auth.json)
+knowledge-mcp --env-file .env.sub logout
 ```
 
-### 5.3 Sub PC 로그인 및 MCP/CLI 사용
-
-`KNOWLEDGE_NODE_ROLE=sub` 환경에서는 로컬 Vault, Qdrant, GPU, 임베딩 모델이 전혀 필요하지 않습니다. `daemon`, `index`, `rebuild`, `backfill-embedding-text`, `auth` 같은 Main 전용 명령은 `sub` 모드에서 차단됩니다.
-
-```powershell
-# 1) Sub PC에서 최초 1회 로그인 (디바이스별 고유 Bearer 토큰 발급 후 .knowledge/client-auth.json 저장)
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub login --label home-laptop
-# 또는 URL을 직접 지정:
-# .\.venv\Scripts\knowledge-mcp.exe login http://100.64.0.10:28765 --label home-laptop
-
-# 2) 원격 데몬 검색 / 상태 확인 / 동기화
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub find "테스트" --text
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub status --text
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub sync
-
-# 3) 로그아웃 (로컬에 저장된 해당 URL의 자격증명 삭제)
-.\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub logout
-```
-
-MCP 클라이언트(Codex, Claude Code 등)를 Sub PC에서 연결할 때는 `serve` 명령에 `.env.sub`를 연결합니다:
+To connect an MCP client (such as Codex or Claude Code) from a Sub client, pass `--env-file` to `serve`:
 
 ```toml
+# ~/.codex/config.toml (POSIX example; on Windows use .venv\Scripts\knowledge-mcp.exe)
 [mcp_servers.obsidian_knowledge]
-command = "C:\\Path\\To\\obsidian-knowledge-mcp\\.venv\\Scripts\\knowledge-mcp.exe"
-args = ["--env-file", "C:\\Path\\To\\obsidian-knowledge-mcp\\.env.sub", "serve", "--client", "codex"]
+command = "/path/to/obsidian-knowledge-mcp/.venv/bin/knowledge-mcp"
+args = ["--env-file", "/path/to/obsidian-knowledge-mcp/.env.sub", "serve", "--client", "codex"]
 startup_timeout_sec = 60
 ```
 
 > [!TIP]
-> 비대화형(headless/CI) 클라이언트에서는 `login` 대신 `.env`의 `KNOWLEDGE_API_TOKEN`을 사용할 수 있지만, 일반 대화형 PC에서는 평문 토큰을 `.env`에 두지 않고 `knowledge-mcp login`으로 디바이스별 토큰을 발급·관리하는 것을 권장합니다.
+> For headless/CI scripts, you may set a static `KNOWLEDGE_API_TOKEN` in `.env.sub`. For interactive devices, prefer `knowledge-mcp login` so each device gets its own revocable token without storing plaintext secrets in `.env`.
 
-### 5.4 내장 웹 대시보드 (`http://<main-ip>:28765/dashboard`)
+### 5.4 Built-In Web Dashboard (`http://<main-ip>:28765/dashboard`)
 
-Main PC 데몬은 별도 프론트엔드 빌드나 Node.js 없이 경량 내장 웹 대시보드를 제공합니다.
-
-- **세션 로그인**: `auth set-password`로 설정한 비밀번호로 로그인하면 `HttpOnly`, `SameSite=Strict` 서명 쿠키가 발급됩니다.
-- **인덱스 및 데몬 상태 모니터링**: 현재 상태(`starting` / `indexing` / `ready` / `error`), `node_role`, `bind_host`, `allowed_hosts`, 모델 정밀도·포인트 수 확인 및 수동 `Sync Now` 트리거가 가능합니다.
-- **디바이스 토큰 관리**: 발급된 각 클라이언트(`label`, `created_at`, `last_used_at`)를 확인하고 분실·교체된 기기의 토큰만 개별 폐기(`Revoke`)할 수 있습니다.
-- **Opt-In 로그 토글 및 실시간 로그 뷰어**: Query Log / Error Trace Log 활성화 상태를 대시보드에서 켜고 끌 수 있으며(`.knowledge/runtime-settings.json`에 영구 저장되어 데몬 재시작 후에도 유지), 최근 로그를 브라우저에서 바로 열람할 수 있습니다.
+Served directly by the FastMCP HTTP app with zero external frontend build or Node.js dependency:
+- **Session Login**: Authenticates with the `auth set-password` password and issues a signed `HttpOnly; SameSite=Strict` session cookie.
+- **Status & Sync**: Shows daemon state (`starting`/`indexing`/`ready`/`error`), `node_role`, `bind_host`, `allowed_hosts`, model precision/point counts, and a manual `Sync Now` trigger.
+- **Per-Device Token Revocation**: Lists active client tokens (`label`, `created_at`, `last_used_at`) and lets you revoke individual lost or retired devices immediately.
+- **Persistent Opt-In Log Toggles & Viewer**: Enables/disables Query Log and Error Trace Log live (persisted atomically in `.knowledge/runtime-settings.json` across restarts) and displays recent entries in the browser.
 
 ---
 
-## 6. Opt-In 로깅 프라이버시 모델
+## 6. Opt-In Diagnostic Logging & Privacy Invariants
 
-기본값(`false`)에서는 **어떠한 검색어 원문이나 예외 트레이스백도 디스크에 남지 않습니다.** 디버깅이나 운영 관측이 필요할 때만 `.env` 또는 `/dashboard`에서 명시적으로 켤 수 있습니다.
+By default (`false`), **no raw query text or Python tracebacks are written to disk**. Enable opt-in logs only when debugging or observing remote traffic.
 
-| 저장소 / 파일 | 기본 상태 | 기록 내용 | 상한 및 회전 |
+| File | Default | Recorded Fields | Retention / Rotation |
 | :--- | :--- | :--- | :--- |
-| **`.knowledge/state.sqlite3`** | 항상 활성 | 질의 시각, 지연 시간, 결과 수, 리랭크 여부, 안정 오류 코드 (원문·경로·본문 절대 미기록) | 30일 / 10,000행 |
-| **`.knowledge/daemon.log`** | 항상 활성 | 시각, 심각도, 고정 `event_code` (원문·스택 트레이스·경로 폐기) | 1 MiB × 3 백업 |
-| **`.knowledge/query.jsonl`** | **Opt-In (`false`)** | 타임스탬프, `client_label`, `token_id`, `transport`, 검색어·필터, 결과 수, 지연 시간 | `KNOWLEDGE_QUERY_LOG_MAX_BYTES` (5 MiB) × 3 백업 |
-| **`.knowledge/error-trace.log`** | **Opt-In (`false`)** | 타임스탬프, `operation`, `client_label`, `path`, 예외 트레이스백 | `KNOWLEDGE_ERROR_TRACE_LOG_MAX_BYTES` (2 MiB) × 3 백업 |
+| **`.knowledge/state.sqlite3`** | Always on | Query timestamp, latency, result count, rerank requested/applied, stable error code (never raw query, path, or body) | 30 days / 10,000 rows |
+| **`.knowledge/daemon.log`** | Always on | Timestamp, severity, fixed `event_code` (never raw queries, paths, or tracebacks) | 1 MiB × 3 backups |
+| **`.knowledge/query.jsonl`** | **Opt-In (`false`)** | Timestamp, `client_label`, `token_id`, `transport`, query & filters, result count, elapsed ms | `KNOWLEDGE_QUERY_LOG_MAX_BYTES` (5 MiB) × 3 backups |
+| **`.knowledge/error-trace.log`** | **Opt-In (`false`)** | Timestamp, `operation`, `client_label`, `path`, exception traceback | `KNOWLEDGE_ERROR_TRACE_LOG_MAX_BYTES` (2 MiB) × 3 backups |
 
-- **자동 비밀 마스킹**: Opt-In 로그가 켜져 있더라도 `Authorization:` 헤더, `Bearer ...`, `kmcp_...` 토큰, JSON `"password"` 필드는 디스크 기록 전 `[REDACTED]`로 자동 치환됩니다.
-- **핵심 불변량 유지**: Opt-In 로그를 켜더라도 `state.sqlite3`와 `daemon.log`에는 여전히 검색어 원문이나 트레이스백이 절대 기록되지 않습니다.
+- **Automatic Secret Redaction**: Even when opt-in logging is enabled, `Authorization:` headers, `Bearer ...`, `kmcp_...` tokens, and JSON `"password"` fields are scrubbed to `[REDACTED]` before hitting disk.
+- **Core Invariants Preserved**: Enabling opt-in logs never changes the payload-free guarantees of `state.sqlite3` or `daemon.log`.
 
 ---
 
-## 7. 3분 교차 PC 스모크 테스트 체크리스트
+## 7. 3-Minute Cross-Device Smoke Test Checklist
 
-Main PC와 Sub PC 연결을 마친 뒤 아래 순서로 3분 안에 전체 동작을 검증하세요:
-
-1. **Main PC — 비밀번호 및 데몬 기동 확인**
-   ```powershell
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.home auth set-password
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.home daemon start
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.home status --text
+1. **Main Host — Password & Daemon Startup**:
+   ```bash
+   knowledge-mcp --env-file .env.remote-vpn auth set-password
+   knowledge-mcp --env-file .env.remote-vpn daemon start
+   knowledge-mcp --env-file .env.remote-vpn status --text
    ```
-   - `ready` 상태와 Qdrant 포인트 수가 정상 출력되는지 확인합니다.
-2. **Main PC — 방화벽 및 `/health` 확인**
-   - `http://<main-ip>:28765/health` 접속 시 HTTP 200 JSON 응답이 오는지 확인합니다.
-   - 미인증 상태로 `http://<main-ip>:28765/api/status` 요청 시 HTTP `401`이 반환되는지 확인합니다.
-3. **Sub PC — 원격 로그인 및 검색 확인**
-   ```powershell
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub login --label smoke-test
-   .\.venv\Scripts\knowledge-mcp.exe --env-file .env.sub find "테스트" --text
+   Confirm `ready` state and expected Qdrant point count.
+2. **Main Host — Firewall & Auth Check**:
+   - `GET http://<main-ip>:28765/health` returns HTTP `200` with minimal JSON status.
+   - Unauthenticated `GET http://<main-ip>:28765/api/status` returns HTTP `401`.
+3. **Sub Client — Remote Login & Search**:
+   ```bash
+   knowledge-mcp --env-file .env.sub login --label smoke-test
+   knowledge-mcp --env-file .env.sub find "smoke test" --text
    ```
-   - 검색 결과가 정상 반환되면 성공입니다.
-4. **브라우저 — 대시보드 검증**
-   - `http://<main-ip>:28765/dashboard`에서 비밀번호로 로그인 후, Tokens 목록에 `smoke-test` 토큰이 표시되는지 확인하고 필요 시 `Revoke` 후 Sub PC에서 `401` 차단을 확인합니다.
-5. **Opt-In 로그 토글 확인 (선택)**
-   - 대시보드에서 Query Log를 잠깐 켠 뒤 Sub PC에서 1회 검색하고 로그 뷰어에 `smoke-test`가 표시되는지 확인한 뒤 다시 끕니다.
+   Confirm search results return cleanly.
+4. **Browser — Dashboard & Revocation**:
+   - Sign in at `http://<main-ip>:28765/dashboard`, confirm `smoke-test` appears under Tokens, revoke it, and verify the Sub client now receives exit code `5` (`401 Unauthorized`).
+5. **Opt-In Logging Toggle (Optional)**:
+   - Briefly enable Query Log in the dashboard, run one search from a logged-in Sub client, verify the entry appears in the viewer, and toggle Query Log back off.

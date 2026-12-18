@@ -1,18 +1,19 @@
-# 문서 메타데이터 및 설정 가이드
+# Metadata & Configuration Guide
 
-이 문서는 `obsidian-knowledge-mcp`에서 문서 메타데이터(Frontmatter, Sidecar YAML), 보안 등급(Security Level), 무시 패턴(`.knowledgeignore`), 그리고 통합 Vault 설정(`.knowledge.yaml`)을 구성하는 방법을 안내합니다.
+This guide explains how to configure document metadata (YAML frontmatter and sidecar YAML), security levels, ignore patterns (`.knowledgeignore`), and unified Vault configuration (`.knowledge.yaml`) in `obsidian-knowledge-mcp`.
 
 ---
 
-## 1. 문서 메타데이터 설정 방법
+## 1. Document Metadata
 
-문서의 생성일, 문서 유형, 보안 등급을 지정하면 `qdrant-find` 도구에서 정밀한 필터링(`document_type`, `created_from/to`, `modified_from/to`, `include_private`)이 가능합니다.
+Setting document dates, types, and security levels enables precise filtering in `qdrant-find` and `knowledge-mcp find` (`document_type`, `created_from/to`, `modified_from/to`, `include_private`).
 
-### 1.1 Markdown 문서 (.md)
-Markdown 파일의 최상단에 `---`로 감싸진 YAML Frontmatter를 작성합니다.
+### 1.1 Markdown Documents (`.md`)
+Add YAML frontmatter enclosed by `---` at the top of a Markdown file:
 
 ```markdown
 ---
+title: Weekly Architecture Review
 security: private
 document_type: diary
 created_at: 2026-01-15
@@ -21,29 +22,29 @@ tags:
   - reflection
 ---
 
-# 오늘의 회고
+# Weekly Architecture Review
 
-본문 내용이 여기에 들어갑니다...
+Body content goes here...
 ```
 
 > [!NOTE]
-> 기존 볼트에서 다른 키명(예: `type`, `category`, `visibility`, `date`)을 이미 사용하고 있다면 `.knowledge.yaml`의 `metadata.fields`에서 키 우선순위 별칭을 매핑할 수 있습니다.
+> If your existing Vault uses different frontmatter keys (such as `type`, `category`, `visibility`, or `date`), map them in `.knowledge.yaml` under `metadata.fields` as ordered fallback lists.
 
-### 1.2 TXT 및 PDF 문서 (Sidecar YAML)
-텍스트 파일이나 PDF 파일은 본문 내에 메타데이터를 직접 삽입하기 어려우므로, 대상 파일과 같은 디렉터리에 **동일한 파일명 뒤에 Sidecar 접미사(기본값 `.meta.yaml`)를 붙인 Sidecar 파일**을 생성합니다. Sidecar 접미사는 `.knowledge.yaml`의 `metadata.sidecar_suffix`로 변경할 수 있습니다.
+### 1.2 TXT and PDF Documents (Sidecar YAML)
+Because plain text and PDF files cannot easily embed YAML frontmatter, place a sidecar YAML file in the same directory using the exact filename plus the configured sidecar suffix (default `.meta.yaml`, customizable via `metadata.sidecar_suffix`):
 
-- **원본 파일**: `2026-resume.pdf`
-- **Sidecar 파일**: `2026-resume.pdf.meta.yaml`
+- **Source file**: `2026-resume.pdf`
+- **Sidecar file**: `2026-resume.pdf.meta.yaml`
 
 ```yaml
 security: public
-document_type: experience
+document_type: project
 created_at: 2026-02-01
 modified_at: 2026-03-10
 ```
 
-- **원본 파일**: `quick-memo.txt`
-- **Sidecar 파일**: `quick-memo.txt.meta.yaml`
+- **Source file**: `quick-memo.txt`
+- **Sidecar file**: `quick-memo.txt.meta.yaml`
 
 ```yaml
 security: private
@@ -52,100 +53,102 @@ document_type: note
 
 ---
 
-## 2. 보안 등급 및 프라이버시 모델
+## 2. Security Levels & Privacy Filtering
 
 ### 2.1 `public` vs `private`
-- **`public` (기본값)**: `security` 필드가 생략된 문서는 기본적으로 `metadata.security.default`(기본 `"public"`)로 분류됩니다.
-- **`private`**: 문서 Frontmatter 또는 Sidecar YAML에 비공개 값(기본 `"private"`)을 명시한 문서가 `private`으로 분류됩니다.
-- 볼트에서 `"open"`, `"confidential"` 같은 커스텀 값을 쓰고 있다면 `.knowledge.yaml`의 `metadata.security.public_values` / `private_values`로 표준값(`"public"` / `"private"`)에 매핑할 수 있습니다.
+- **`public` (default)**: Documents omitting a security field inherit `metadata.security.default` (default `"public"`).
+- **`private`**: Documents whose frontmatter or sidecar matches a private value (default `"private"`) are stored with canonical `security_level: "private"`.
+- Custom values (such as `"open"`, `"shareable"`, `"confidential"`, `"internal"`) can be mapped to canonical `"public"` / `"private"` via `metadata.security.public_values` and `metadata.security.private_values` in `.knowledge.yaml`.
 
-### 2.2 검색 필터 동작 (`include_private`)
-- **`include_private=false` (기본값)**:
-  - AI 에이전트(Codex, Claude Code, Antigravity)가 일상적인 코딩이나 질의를 수행할 때 개인 일기, 민감한 금융/계정 메모 등 `private`으로 지정된 청크가 컨텍스트로 유출되지 않도록 차단합니다.
+### 2.2 Search Filter Behavior (`include_private`)
+- **`include_private=false` (default)**:
+  - Prevents `private` chunks (personal journals, confidential drafts, sensitive notes) from entering an AI assistant's prompt context during routine coding or lookup tasks.
 - **`include_private=true`**:
-  - 사용자가 명시적으로 "내 비공개 문서도 포함해서 찾아줘"라고 요청한 경우에만 필터를 해제하여 검색 결과에 포함시킵니다.
+  - Includes `private` chunks only when the user or caller explicitly opts in.
 
 > [!WARNING]
-> 이 기능은 프롬프트 컨텍스트 격리를 위한 **클라이언트 검색 필터**이며, 암호화 기반의 접근 제어나 인증(Authentication) 시스템이 아닙니다.
+> `include_private` is a **client-side prompt context isolation filter**, not cryptographic access control or authentication. For network-level access control across multiple devices, see the [Remote Access, Firewall & Security Guide](remote-access-and-security.md).
 
 ---
 
-## 3. 색인 제외 규칙 (`.knowledgeignore`)
+## 3. Ignore Rules (`.knowledgeignore`)
 
-Vault 내부에서 색인하지 않을 디렉터리나 파일 패턴을 지정합니다.
+Specify directories or file patterns inside your Vault that should never be indexed.
 
-- **위치**: 프로젝트 루트 폴더의 `.knowledgeignore` (선택적으로 `.knowledgeignore.local`, `.env`의 `KNOWLEDGE_EXTRA_IGNORES` 추가 가능)
-- **문법**: `.gitignore`와 동일한 pathspec(`gitwildmatch`) 문법 지원
+- **Location**: `.knowledgeignore` in the project root (plus optional git-ignored `.knowledgeignore.local`, and `KNOWLEDGE_EXTRA_IGNORES` in `.env`)
+- **Syntax**: Standard `.gitignore` / `gitwildmatch` patterns via `pathspec`
 
 ```text
-# 템플릿 및 임시 폴더 제외
+# Exclude templates and Obsidian internal directories
 Templates/
 .trash/
 .obsidian/
 
-# 특정 확장자나 대용량 바이너리 제외
+# Exclude specific extensions or large artifacts
 *.canvas
 *.excalidraw.md
 archive/**/*.pdf
 
-# 특정 개인 폴더 제외
+# Exclude private folders completely
 Private/Confidential/
 ```
 
 ---
 
-## 4. 통합 Vault 설정 (`.knowledge.yaml`)
+## 4. Unified Vault Configuration (`.knowledge.yaml`)
 
-`.knowledge.yaml`은 문서 탐색, 유형 분류, 마크다운 파싱, 메타데이터 매핑, 청킹, 검색·BM25 파라미터까지 6개 영역을 한 곳에서 선언적으로 제어합니다.
+`.knowledge.yaml` declaratively controls 6 Vault-specific domains in one place: discovery, document type rules, Markdown filtering, metadata mapping, chunking, and retrieval/BM25 tuning.
 
-### 4.1 파일 위치, 중립 기본값 및 `config_source`
+### 4.1 File Location, Neutral Defaults & `config_source`
+- **Setup**: Copy `.knowledge.yaml.example` to `.knowledge.yaml` in the project root (git-ignored), or set `KNOWLEDGE_CONFIG_PATH` in `.env` to a custom YAML file (relative paths resolve against `KNOWLEDGE_PROJECT_ROOT`).
+- **Zero-Config Neutral Defaults**: When neither `.knowledge.yaml` nor `KNOWLEDGE_CONFIG_PATH` is present, neutral language-agnostic defaults apply. Omitted sections or keys automatically inherit built-in defaults.
+- **`config_source` Reporting**: `knowledge-index-status`, `GET /api/status`, and `knowledge-mcp status` report where active configuration came from without leaking local paths:
+  - `"defaults"`: built-in neutral defaults active
+  - `"file"`: loaded from `<project_root>/.knowledge.yaml`
+  - `"custom_file"`: loaded from `KNOWLEDGE_CONFIG_PATH`
 
-- **설정 방법**: 프로젝트 루트의 `.knowledge.yaml.example`을 `.knowledge.yaml`(git 추적 제외)로 복사해 수정하거나, `.env` / 환경변수 `KNOWLEDGE_CONFIG_PATH`에 사용자 지정 YAML 파일 경로를 지정합니다(상대 경로는 `KNOWLEDGE_PROJECT_ROOT` 기준 해석).
-- **중립 기본값 (Zero-Config)**: `.knowledge.yaml`이 없고 `KNOWLEDGE_CONFIG_PATH`도 비어 있으면 언어·볼트 중립적인 내장 기본값으로 정상 동작합니다. 생략한 섹션이나 키 역시 내장 기본값을 자동으로 상속합니다.
-- **`status`의 `config_source` 노출**: `knowledge-index-status`, `GET /api/status`, `knowledge-mcp status` 응답은 실제 경로를 노출하지 않고 설정 출처를 `config_source` 필드로 보고합니다.
-  - `"defaults"`: `.knowledge.yaml`과 `KNOWLEDGE_CONFIG_PATH`가 모두 없어 내장 기본값 사용 중
-  - `"file"`: 프로젝트 루트의 `.knowledge.yaml` 로드
-  - `"custom_file"`: `KNOWLEDGE_CONFIG_PATH`로 지정한 파일 로드
+### 4.2 Strict Fail-Fast Validation
+`.knowledge.yaml` is validated strictly at startup. Any of the following immediately raises `ValueError` rather than silently ignoring misconfigurations:
+- Invalid YAML syntax or wrong root/section types
+- Unknown keys (including typos) anywhere in the schema
+- A `KNOWLEDGE_CONFIG_PATH` pointing to a nonexistent file
+- Out-of-range values: unsupported `discovery.extensions`, `max_file_size_mb <= 0`, `chunking.max_tokens <= 0`, `overlap_tokens >= max_tokens`, `retrieval.default_limit > max_limit`, etc.
+- Overlapping values between `metadata.security.public_values` and `private_values`
+- Invalid Python regular expressions in `markdown.related_sections.heading_patterns`
+- Invalid `metadata.timezone` or duplicate/unsupported `metadata.date_sources`
 
-### 4.2 엄격 검증 (Fail-Fast)
+### 4.3 Reloading & Reindexing Behavior (No Hot-Reload)
+- **Restart Required**: `.knowledge.yaml` is loaded once at startup into an immutable `VaultConfig`. Stop and restart the daemon after editing:
+  - **Windows (PowerShell)**:
+    ```powershell
+    .\.venv\Scripts\knowledge-mcp.exe daemon stop
+    .\.venv\Scripts\knowledge-mcp.exe daemon start
+    ```
+  - **Linux / macOS (bash)**:
+    ```bash
+    ./.venv/bin/knowledge-mcp daemon stop
+    ./.venv/bin/knowledge-mcp daemon start
+    ```
+- **Automatic Reindexing**: Changes to `discovery`, `types`, `markdown`, `metadata`, or `chunking` change the normalized `vault_config` indexing fingerprint, so affected files are reindexed automatically on the next `sync` (including daemon startup sync).
+- **Search-Only Tuning**: Changing `retrieval` fields other than `bm25` (`prefetch_limit`, `rerank_candidates`, `max_chunks_per_source`, `default_limit`, `max_limit`) does **not** trigger reindexing.
+- **Changing `retrieval.bm25`**: BM25 tokenizer/language options are stored in the Qdrant collection schema. After changing `bm25`, either point `KNOWLEDGE_COLLECTION` to a new collection name or run a full rebuild (`knowledge-mcp sync --rebuild` / `knowledge-mcp rebuild`) after restarting the daemon.
 
-설정 파일은 기동 시 엄격하게 검증되며, 다음 문제가 있으면 **기동 시 즉시 `ValueError`로 중단**됩니다(오타나 잘못된 설정이 조용히 무시되지 않음).
+### 4.4 The 6-Section Schema
 
-- YAML 문법 오류 또는 루트/섹션 타입 불일치
-- 스키마에 없는 알 수 없는 키(오타 포함)
-- `KNOWLEDGE_CONFIG_PATH`에 지정한 파일이 존재하지 않는 경우
-- 잘못된 값 범위: 지원하지 않는 `discovery.extensions`, `max_file_size_mb <= 0`, `chunking.max_tokens <= 0`, `overlap_tokens >= max_tokens`, `retrieval.default_limit > max_limit` 등
-- `metadata.security.public_values`와 `private_values` 간 값 중복
-- `markdown.related_sections.heading_patterns`의 잘못된 정규식
-- 유효하지 않은 `metadata.timezone` 또는 중복·미지원 `metadata.date_sources`
+See [`.knowledge.yaml.example`](../.knowledge.yaml.example) for the full commented template.
 
-### 4.3 반영 방식 (데몬 재기동 필요, No Hot-Reload)
-
-- **데몬 재기동 필수**: `.knowledge.yaml`은 **기동 시 1회 불변 로드**되며 실행 중 핫 리로드를 지원하지 않습니다. 파일을 수정한 뒤에는 반드시 데몬을 중지하고 재시작해야 합니다.
-  ```powershell
-  .\.venv\Scripts\knowledge-mcp.exe daemon stop
-  .\.venv\Scripts\knowledge-mcp.exe daemon start
-  ```
-- **색인 영향 설정 자동 재색인**: `discovery`, `types`, `markdown`, `metadata`, `chunking` 섹션의 변경은 정규화 지문(`vault_config_hash`)에 반영되므로, 데몬 재기동 후 다음 `sync`(기동 시 초기 동기화 포함)에서 영향받은 문서가 자동으로 재색인됩니다.
-- **검색 전용 튜닝 분리**: `retrieval` 섹션 중 `bm25`를 제외한 검색 파라미터(`prefetch_limit`, `rerank_candidates`, `max_chunks_per_source`, `default_limit`, `max_limit`)만 수정한 경우에는 불필요한 문서 재색인을 유발하지 않습니다.
-- **`retrieval.bm25` 변경 시 주의**: `bm25`(`tokenizer`, `language`) 옵션은 Qdrant 컬렉션 스키마 메타데이터에 저장됩니다. 따라서 `bm25` 설정을 바꾼 뒤에는 데몬 재기동 후 `.env`의 `KNOWLEDGE_COLLECTION`을 새 컬렉션 이름으로 지정하거나, 전체 재색인(`knowledge-mcp sync --rebuild` 또는 `knowledge-mcp rebuild`)을 실행해야 합니다.
-
-### 4.4 6개 설정 섹션 상세 스키마
-
-전체 주석형 템플릿은 저장소 루트의 [`.knowledge.yaml.example`](../.knowledge.yaml.example)에서 확인할 수 있습니다.
-
-#### 1) `discovery` (문서 탐색 및 크기 상한)
+#### 1) `discovery` (Source Extensions & File Size Limit)
 ```yaml
 discovery:
-  extensions: [".md", ".txt", ".pdf"]  # [".md", ".txt", ".pdf"] 중 비어 있지 않은 부분집합
-  max_file_size_mb: 30                 # 양수(MB). discover_sources()가 파싱 전 제외하며, 직접 parse_source() 등에서는 skipped_large_file로 스킵
+  extensions: [".md", ".txt", ".pdf"]  # Non-empty subset of [".md", ".txt", ".pdf"]
+  max_file_size_mb: 30                 # Positive number (MB)
 ```
 
-#### 2) `types` (문서 유형 자동 분류)
+#### 2) `types` (Path-Based `document_type` Classification)
 ```yaml
 types:
-  default: "other"                     # 매칭되는 규칙이 없을 때 기본 document_type
-  rules:                               # 볼트 루트 기준 gitwildmatch 패턴 (위에서 아래로 첫 매칭 적용)
+  default: "other"                     # Fallback when no rule matches
+  rules:                               # Ordered gitwildmatch rules relative to Vault root (first match wins)
     diary:
       paths:
         - "Daily/**"
@@ -153,35 +156,41 @@ types:
     project:
       paths:
         - "Projects/**"
+    reference:
+      paths:
+        - "Resources/**"
 ```
-- 파일의 Frontmatter 또는 Sidecar YAML에 명시된 `document_type`(또는 `metadata.fields.document_type` 별칭)이 항상 경로 규칙보다 우선합니다.
-- YAML 1.1에서 불리언으로 해석될 수 있는 유형 이름(예: `"on"`, `"no"`)은 반드시 따옴표로 감싸세요.
+- Explicit `document_type` (or any alias in `metadata.fields.document_type`) in frontmatter or sidecar YAML always takes precedence over path rules.
+- Quote YAML 1.1 boolean-like type names (such as `"on"`, `"no"`) if used.
 
-#### 3) `markdown` (코드 블록 필터링 및 연관 문서 섹션 제외)
+#### 3) `markdown` (Fenced Code Blocks & Related-Links Sections)
 ```yaml
 markdown:
   code_blocks:
     mode: "exclude_all"                # "exclude_all" | "include_all" | "exclude_languages" | "include_languages"
-    languages: []                      # exclude_languages / include_languages 대상 언어 태그 (대소문자 무시)
-    preserve_code_only_heading: true   # 산문 없이 제외된 코드 블록만 있는 섹션에서 헤딩 1줄 청크 보존
+    languages: []                      # Case-insensitive fence tags for exclude_languages / include_languages
+    preserve_code_only_heading: true   # Keep a minimal 1-line heading chunk when a section only contains stripped code
   related_sections:
-    headings: []                       # 정규화된 헤딩과 정확 일치 시 제외할 섹션 목록 (기본 빈 목록 = 비활성)
-    strip_leading_numbers: true        # 정규화 시 앞쪽 번호("1. ", "3.2 " 등) 반복 제거
-    strip_leading_prefixes: []         # 앞쪽 장식 이모지/기호 반복 제거 (\ufe0f 변형 선택자 자동 처리)
-    strip_trailing_suffixes: []        # 뒤쪽 보조 접미사 대소문자 무시 반복 제거 (예: "(Links)")
-    heading_patterns: []               # (고급) 정규화 또는 원문 헤딩에 re.search 매칭할 정규식 목록
+    headings:                          # Exact normalized headings to exclude (built-in default: [] = disabled)
+      - "Links"
+      - "Related Notes"
+      - "See Also"
+    strip_leading_numbers: true        # Strip leading section numbers like "1. " or "3.2 " before matching
+    strip_leading_prefixes: []         # Optional leading emoji/symbol prefixes to strip repeatedly
+    strip_trailing_suffixes: ["(Links)"]  # Case-insensitive trailing suffixes to strip repeatedly
+    heading_patterns: []               # Optional Python regexes matched with re.search
 ```
-- `code_blocks.mode` 4가지 동작:
-  - `"exclude_all"` *(기본)*: 모든 펜스 코드 블록을 본문·임베딩에서 제외하고 줄 범위 포인터(`SearchResult.code_blocks`)만 유지합니다.
-  - `"include_all"`: 모든 펜스 코드 블록을 본문에 포함합니다.
-  - `"exclude_languages"`: `languages`에 지정한 언어 태그의 펜스만 제외하고 나머지는 포함합니다.
-  - `"include_languages"`: `languages`에 지정한 언어 태그의 펜스만 유지하고 나머지는 제외합니다.
+- `code_blocks.mode` options:
+  - `"exclude_all"` *(default)*: Strips all fenced code blocks from chunk text/embeddings and stores line pointers in `SearchResult.code_blocks` (e.g., `["L88-L111 (python)"]`). Inline backticks remain intact.
+  - `"include_all"`: Keeps all fenced code blocks in indexed text.
+  - `"exclude_languages"`: Strips only code fences whose language tag is in `languages`.
+  - `"include_languages"`: Keeps only code fences whose language tag is in `languages`.
 
-#### 4) `metadata` (Sidecar · 필드 별칭 · 보안 매핑 · 타임존 · 날짜 소스)
+#### 4) `metadata` (Sidecar, Field Aliases, Security, Timezone & Dates)
 ```yaml
 metadata:
-  sidecar_suffix: ".meta.yaml"         # "."으로 시작하고 경로 구분자(/, \)가 없는 접미사
-  fields:                              # 단일 문자열 또는 우선순위 리스트
+  sidecar_suffix: ".meta.yaml"         # Must start with "." and contain no path separators
+  fields:                              # Single string or ordered fallback list
     title: ["title"]
     document_type: ["document_type"]
     security: ["security"]
@@ -189,42 +198,42 @@ metadata:
     modified_at: ["modified_at"]
   security:
     default: "public"                  # "public" | "private"
-    public_values: ["public"]          # 서로 중복되지 않는 비어 있지 않은 리스트
+    public_values: ["public"]          # Disjoint non-empty lists
     private_values: ["private"]
-  timezone: "local"                    # "local" | "UTC" | "Z" | "+HH:MM" | "-HH:MM" | IANA 이름(예: "Asia/Seoul")
-  date_sources: ["frontmatter", "git", "filesystem"]  # 중복 없는 비어 있지 않은 부분순열
+  timezone: "local"                    # "local" | "UTC" | "Z" | "+HH:MM" | "-HH:MM" | IANA name (e.g., "UTC", "America/New_York")
+  date_sources: ["frontmatter", "git", "filesystem"]  # Non-empty ordered subset without duplicates
 ```
-- `metadata.timezone`은 타임존 정보가 없는 날짜(naive date)의 해석과 검색 날짜 필터(`created_from/to`, `modified_from/to`)의 일자 경계(`00:00:00`~`23:59:59`) 계산에 일관되게 적용됩니다.
+- `metadata.timezone` is applied consistently both when interpreting naive frontmatter dates and when computing day boundaries (`00:00:00`–`23:59:59`) for search date filters (`created_from/to`, `modified_from/to`).
 
-#### 5) `chunking` (토큰 청킹 및 임베딩 프리픽스)
+#### 5) `chunking` (Token Budget & Embedding Prefix)
 ```yaml
 chunking:
-  max_tokens: 400                      # 청크 최대 토큰 수 (>= 1)
-  overlap_tokens: 60                   # 인접 청크 겹침 토큰 수 (0 <= overlap_tokens < max_tokens)
-  merge_same_heading: true             # 동일 heading_path 인접 문단을 max_tokens까지 병합 (PDF 제외)
+  max_tokens: 400                      # Maximum tokens per chunk (>= 1)
+  overlap_tokens: 60                   # Token overlap between adjacent chunks (0 <= overlap_tokens < max_tokens)
+  merge_same_heading: true             # Merge adjacent paragraphs sharing heading_path up to max_tokens (ignored for PDF)
   embedding_prefix:
-    enabled: true                      # 임베딩 및 리랭커 입력 상단에 프리픽스 부착 여부
+    enabled: true                      # Prepend title/heading context to embedding & reranker inputs
     include_title: true
     include_headings: true
-    heading_separator: " > "           # 요소 간 구분자 (빈 문자열 "" 허용)
+    heading_separator: " > "           # Separator between title and headings ("" allowed)
 ```
 
-#### 6) `retrieval` (검색 · RRF 융합 · 리랭킹 · BM25)
+#### 6) `retrieval` (Hybrid Fusion, Reranking & BM25)
 ```yaml
 retrieval:
-  prefetch_limit: 20                   # Dense / BM25 각 브랜치 1차 후보 수 (>= 1)
-  rerank_candidates: 40                # RRF 융합 후 Cross-Encoder 리랭커 전달 상한 (>= 1)
-  max_chunks_per_source: 2             # 동일 문서(source_path)당 최대 반환 청크 수 (>= 1)
-  default_limit: 8                     # 검색 시 limit 미지정 기본값 (>= 1)
-  max_limit: 20                        # 검색 요청 허용 최대 limit (>= default_limit)
+  prefetch_limit: 20                   # First-stage candidates per branch (Dense and BM25 each, >= 1)
+  rerank_candidates: 40                # Max RRF-fused candidates passed to CrossEncoder (>= 1)
+  max_chunks_per_source: 2             # Max chunks returned from the same document (>= 1)
+  default_limit: 8                     # Default limit when omitted (1 <= default_limit <= max_limit)
+  max_limit: 20                        # Hard upper bound on requested limit
   bm25:
-    tokenizer: "multilingual"          # Qdrant 내장 BM25 토크나이저
-    language: "none"
+    tokenizer: "multilingual"          # Qdrant built-in BM25 tokenizer (e.g., "multilingual" or "word")
+    language: "none"                   # Optional language stemmer (e.g., "english" with tokenizer: "word")
 ```
 
 ---
 
-## 5. 파일 크기 상한 정책
+## 5. File Size Ceiling Policy
 
-- 시스템 안정성 및 VRAM/메모리 고갈 방지를 위해 `.knowledge.yaml`의 `discovery.max_file_size_mb`(기본 **30MB**)를 초과하는 파일은 `discover_sources()` 단계에서 파싱 전에 색인 대상에서 자동으로 제외됩니다.
-- `parse_source()`를 직접 호출하거나 탐색 이후 파일 크기가 상한을 초과한 대용량 파일은 에러 대신 `skipped_large_file`로 기록되어 정상 스킵 처리됩니다.
+- To protect host RAM and VRAM from oversized binary or log files, files exceeding `discovery.max_file_size_mb` (default **30 MB**) are excluded during `discover_sources()` before parsing.
+- If a file exceeds the ceiling when passed directly to `parse_source()` or grows past the limit after discovery, it is recorded cleanly as `skipped_large_file` rather than failing the indexing run.
