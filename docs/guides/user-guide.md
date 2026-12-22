@@ -397,7 +397,7 @@ Always take Qdrant collection snapshots and read-only SQLite backups (`state.sql
 ### 8.2 Common Issues
 - **`daemon start` did not apply `.env` or `.knowledge.yaml` changes**: `daemon start` is a no-op if a daemon is already running. Run `knowledge-mcp daemon stop` followed by `knowledge-mcp daemon start`.
 - **Startup fails with `ValueError` on `.knowledge.yaml`**: Configuration validation is fail-fast. Check the error message for typos, unknown keys, invalid ranges, or invalid IANA timezone names.
-- **Repeated `parse_failed` files**: Inspect unindexed files using the diagnostic script in [Qdrant Status & Diagnostics Guide](qdrant-status-and-diagnostics.md#43-track-unindexed-pending--failed-files). Common causes are encrypted/corrupt PDFs or malformed YAML frontmatter; fix the file or add it to `.knowledgeignore`.
+- **Repeated `parse_failed` files**: Inspect unindexed files using the diagnostic script in [Qdrant Status & Diagnostics Guide](qdrant-status-and-diagnostics.md#43-track-unindexed-pending-failed-files). Common causes are encrypted/corrupt PDFs or malformed YAML frontmatter; fix the file or add it to `.knowledgeignore`.
 - **Stale `.knowledge/index.lock` file**: `index.lock` is an OS advisory lock anchor (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX). The OS releases the lock automatically when a process exits; the file remaining on disk does not mean the lock is held.
 - **Local privacy & retention**: `state.sqlite3` never stores plaintext queries, filters, or paths (default retention: 30 days / 10,000 query rows, 30 days / 1,000 index run rows). `daemon.log` rotates at 1 MiB × 3 backups with event codes only. Opt-in redacted logs (`query.jsonl`, `error-trace.log`) are disabled by default.
 
