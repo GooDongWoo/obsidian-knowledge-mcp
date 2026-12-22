@@ -2,7 +2,7 @@
 
 This reference documents resource guardrails, PyTorch inference precision policies, reranker fallback semantics, local privacy/retention defaults, and legacy upgrade procedures.
 
-Back to [Documentation Hub](../README.md) | [README](../../README.md)
+Back to [Documentation Hub](../README.md) | [GitHub README](https://github.com/GooDongWoo/obsidian-knowledge-mcp#readme)
 
 ---
 

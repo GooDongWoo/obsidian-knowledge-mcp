@@ -1,0 +1,79 @@
+site_name: Obsidian Knowledge MCP
+site_url: https://goodongwoo.github.io/obsidian-knowledge-mcp/
+site_description: >-
+  100% local, privacy-preserving RAG and hybrid retrieval MCP server for Obsidian Vaults.
+  One shared HTTP daemon for Claude Code, OpenAI Codex, Cursor, and Antigravity with Qdrant
+  native BM25 + dense vectors and Cross-Encoder re-ranking.
+site_author: Dongwoo Goo
+repo_url: https://github.com/GooDongWoo/obsidian-knowledge-mcp
+repo_name: GooDongWoo/obsidian-knowledge-mcp
+copyright: Copyright &copy; 2026 Dongwoo Goo (MIT License)
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: deep purple
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: deep purple
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: README.md
+  - FAQ & Comparisons: faq.md
+  - Guides:
+      - User & Operations Guide: guides/user-guide.md
+      - Metadata & Configuration: guides/metadata-and-configuration.md
+      - Remote Access & Security: guides/remote-access-and-security.md
+      - Qdrant Status & Diagnostics: guides/qdrant-status-and-diagnostics.md
+  - Reference:
+      - API & CLI Reference: reference/api-and-cli.md
+      - Runtime, Precision & Privacy: reference/runtime-and-privacy.md
+  - Architecture & Benchmarks:
+      - Architecture Decision Records: history/architecture-decisions.md
+      - 2026-09-20 Daemon & Resource Limits: history/2026-09-20-daemon-architecture-and-resource-limits.md
+      - 2026-09-29 FastMCP 4 Migration: history/2026-09-29-fastmcp4-migration-results.md
+      - 2026-10-01 Qdrant Hardening Benchmarks: history/2026-10-01-qdrant-hardening-results.md
+      - 2026-10-03 Hardening Summary: history/2026-10-03-qdrant-daemon-hardening-summary.md
+      - 2026-10-21 BF16 Results & Runbook: history/2026-10-21-bf16-inference-results-and-runbook.md
+
+exclude_docs: |
+  overrides/

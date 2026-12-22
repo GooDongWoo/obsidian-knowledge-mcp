@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="{% if page and page.title %}{{ page.title }} — {% endif %}{{ config.site_name }}" />
+  <meta property="og:description" content="{{ config.site_description }}" />
+  <meta property="og:url" content="{{ page.canonical_url if page and page.canonical_url else config.site_url }}" />
+  <link rel="alternate" type="text/plain" title="LLMs Context Summary" href="{{ config.site_url }}llms.txt" />
+  <link rel="alternate" type="text/plain" title="LLMs Full Documentation" href="{{ config.site_url }}llms-full.txt" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Obsidian Knowledge MCP",
+    "alternateName": "obsidian-knowledge-mcp",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, Linux, macOS",
+    "softwareVersion": "0.1.0",
+    "description": "100% local, privacy-preserving RAG and hybrid retrieval Model Context Protocol (MCP) server for Obsidian Vaults. Uses one shared HTTP daemon for Claude Code, OpenAI Codex, Cursor, and Antigravity with local native Qdrant BM25 + dense vectors and Cross-Encoder re-ranking.",
+    "url": "https://goodongwoo.github.io/obsidian-knowledge-mcp/",
+    "downloadUrl": "https://pypi.org/project/obsidian-knowledge-mcp/",
+    "codeRepository": "https://github.com/GooDongWoo/obsidian-knowledge-mcp",
+    "license": "https://opensource.org/licenses/MIT",
+    "programmingLanguage": "Python",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "Dongwoo Goo",
+      "url": "https://github.com/GooDongWoo"
+    }
+  }
+  </script>
+  {% if page and (page.is_homepage or page.file.src_path == 'faq.md') %}
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "Why does running local Obsidian RAG MCP across multiple AI coding agents freeze my PC?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Naive stdio MCP servers spawn a separate Python process per AI client, loading duplicate multi-gigabyte PyTorch embedding and reranker models per agent (13.5 GB+ across three clients). Obsidian Knowledge MCP runs a single shared local HTTP daemon (:28765) behind lightweight ~15 MB stdio proxies that import zero ML libraries."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How is Obsidian Knowledge MCP different from basic Obsidian CRUD MCP servers?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Basic Obsidian MCP servers focus on creating, editing, and moving Markdown files with substring search. Obsidian Knowledge MCP is a read-only local RAG and hybrid retrieval engine combining dense embeddings (BAAI/bge-m3), Qdrant native BM25, Reciprocal Rank Fusion (RRF), and Cross-Encoder re-ranking (BAAI/bge-reranker-v2-m3) with exact line-range source pointers."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does any note content, search query, or telemetry leave my machine?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Embeddings, re-ranking, and native Qdrant storage run 100% on-device without cloud API keys. External telemetry is disabled and default SQLite metrics store zero plaintext queries, file paths, or document bodies."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Can I use Obsidian Knowledge MCP without an NVIDIA GPU or with different Hugging Face models?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. CPU inference is fully supported on Windows, Linux, and macOS, and any Hugging Face sentence-transformers embedding model or CrossEncoder reranker can be configured via .env with automatic vector dimension detection."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Can I share one indexed Obsidian Vault across my desktop and laptop?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. Run your desktop as a main node over a Mesh VPN (Tailscale/WireGuard) or Private LAN with fail-closed Bearer authentication, and connect laptops as sub nodes via knowledge-mcp login with zero local GPU or Qdrant storage required."
+        }
+      }
+    ]
+  }
+  </script>
+  {% endif %}
+{% endblock %}

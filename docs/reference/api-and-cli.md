@@ -2,7 +2,7 @@
 
 This reference documents the MCP tool contract, the 1:1 parity JSON REST API, CLI flags and exit codes, and the stdio proxy's timeout/startup semantics.
 
-Back to [Documentation Hub](../README.md) | [README](../../README.md)
+Back to [Documentation Hub](../README.md) | [GitHub README](https://github.com/GooDongWoo/obsidian-knowledge-mcp#readme)
 
 ---
 

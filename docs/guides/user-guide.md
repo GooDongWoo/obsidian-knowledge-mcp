@@ -46,7 +46,15 @@ This guide covers installation, model selection, indexing, background daemon man
 
 Python `3.11` or higher is required.
 
+> [!NOTE]
+> **Runtime Directory Defaults (`KNOWLEDGE_PROJECT_ROOT`):**
+> - **PyPI / `uvx` wheel install:** defaults to `~/.obsidian-knowledge-mcp` (storing `.knowledge/state.sqlite3`, daemon logs, and optional `.env` / `.knowledge.yaml`).
+> - **Source checkout (`git clone` + `pip install -e .`):** defaults to the cloned repository root.
+> - Setting `KNOWLEDGE_PROJECT_ROOT` explicitly overrides the default in either mode.
+
 ### 2.1 Virtual Environment & Dependencies
+
+Install the PyTorch wheel for your hardware first, then install either **`obsidian-knowledge-mcp` from PyPI** (`pip install obsidian-knowledge-mcp`) or an editable source checkout (`pip install -e .`).
 
 #### Windows (PowerShell — CUDA GPU or CPU)
 ```powershell
@@ -60,7 +68,9 @@ python -m pip install torch==2.11.0+cu128 --index-url https://download.pytorch.o
 # Option B: CPU-only build (if no NVIDIA GPU is available)
 # python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
-python -m pip install -e .
+# Install from PyPI (recommended) or from a cloned source checkout (-e .)
+python -m pip install obsidian-knowledge-mcp
+# python -m pip install -e .
 python -m pip check
 ```
 
@@ -81,7 +91,9 @@ pip install torch --index-url https://download.pytorch.org/whl/cpu
 # Option B: CUDA 12.8 GPU
 # pip install torch==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
 
-pip install -e .
+# Install from PyPI (recommended) or from a cloned source checkout (-e .)
+pip install obsidian-knowledge-mcp
+# pip install -e .
 pip check
 ```
 
@@ -91,7 +103,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install torch
-pip install -e .
+# Install from PyPI (recommended) or from a cloned source checkout (-e .)
+pip install obsidian-knowledge-mcp
+# pip install -e .
 pip check
 ```
 
@@ -333,7 +347,7 @@ knowledge-mcp serve --client codex
 Checks whether the daemon is running, starts it automatically if needed (in `main` mode), and bridges `stdio` ↔ Streamable HTTP `/mcp`.
 
 ### 6.2 Client Snippets
-See [Section 5 of README.md](../README.md#5-mcp-client-configuration) for copy-pasteable Windows and Linux/macOS snippets for **OpenAI Codex** (`~/.codex/config.toml`), **Claude Code** (`claude_desktop_config.json`), and **Antigravity**.
+See [MCP Client Configuration in README.md](https://github.com/GooDongWoo/obsidian-knowledge-mcp#mcp-client-configuration) for copy-pasteable Windows and Linux/macOS snippets for **OpenAI Codex** (`~/.codex/config.toml`), **Claude Code / Claude Desktop** (`claude_desktop_config.json`), **Cursor**, and **Antigravity**.
 
 ### 6.3 MCP Tools Reference
 
