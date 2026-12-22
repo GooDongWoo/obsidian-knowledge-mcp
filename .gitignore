@@ -16,3 +16,9 @@
 # Agent workspace junctions & runtime artifacts
 .superpowers/
 .worktrees/
+
+# Build & static docs outputs
+dist/
+build/
+*.egg-info/
+site/

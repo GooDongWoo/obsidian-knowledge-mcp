@@ -2,8 +2,37 @@
 name = "obsidian-knowledge-mcp"
 version = "0.1.0"
 description = "Local-first, privacy-preserving MCP server for hybrid semantic and BM25 search across Obsidian Vaults"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
+authors = [{ name = "Dongwoo Goo" }]
+keywords = [
+  "mcp",
+  "model-context-protocol",
+  "obsidian",
+  "qdrant",
+  "rag",
+  "hybrid-search",
+  "semantic-search",
+  "bm25",
+  "reranker",
+  "fastmcp",
+  "local-first",
+  "privacy",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Text Processing :: Indexing",
+]
 dependencies = [
   "fastmcp==4.0.10",
   "mcp==2.2.0",
@@ -15,6 +44,12 @@ dependencies = [
   "PyYAML>=6,<7",
   "tzdata>=2024.1; sys_platform == 'win32'",
 ]
+
+[project.urls]
+Homepage = "https://goodongwoo.github.io/obsidian-knowledge-mcp/"
+Documentation = "https://goodongwoo.github.io/obsidian-knowledge-mcp/"
+Repository = "https://github.com/GooDongWoo/obsidian-knowledge-mcp"
+Issues = "https://github.com/GooDongWoo/obsidian-knowledge-mcp/issues"
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]

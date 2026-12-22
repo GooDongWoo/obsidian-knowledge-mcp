@@ -557,3 +557,92 @@ def test_explicit_env_file_overrides_existing_env_and_fails_when_missing(tmp_pat
         for key in tracked_keys:
             os.environ.pop(key, None)
 
+
+@pytest.mark.env_loading
+def test_resolve_default_project_root_handles_source_checkout_and_wheel_installs(tmp_path, monkeypatch):
+    import os
+    import knowledge_mcp.cli as cli_mod
+    import knowledge_mcp.config as cfg
+
+    # Source checkout preserves repository root
+    repo_root = Path(cfg.__file__).resolve().parents[2]
+    assert cfg.resolve_default_project_root() == repo_root
+
+    # Installed wheel (site-packages without pyproject.toml) falls back to user home dir
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_wheel_file = tmp_path / "venv" / "lib" / "site-packages" / "knowledge_mcp" / "config.py"
+    fake_wheel_file.parent.mkdir(parents=True)
+    fake_wheel_file.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    expected_user_root = (fake_home / cfg.DEFAULT_USER_RUNTIME_DIRNAME).resolve()
+    assert cfg.resolve_default_project_root(fake_wheel_file) == expected_user_root
+
+    # Settings.from_env, Settings(), _load_env_file, and cli._resolve_client_runtime all honor wheel fallback
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    expected_user_root.mkdir(parents=True, exist_ok=True)
+    user_env = expected_user_root / ".env"
+    user_env.write_text(f"KNOWLEDGE_VAULT_ROOT={vault}\n", encoding="utf-8")
+
+    monkeypatch.setattr(cfg, "resolve_default_project_root", lambda module_file=None: expected_user_root)
+    monkeypatch.setattr(cli_mod, "resolve_default_project_root", lambda module_file=None: expected_user_root)
+    monkeypatch.delenv("KNOWLEDGE_PROJECT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_VAULT_ROOT", raising=False)
+    monkeypatch.delenv("KNOWLEDGE_ENV_FILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        loaded = Settings.from_env("codex")
+        assert loaded.project_root == expected_user_root
+        assert loaded.runtime_dir == expected_user_root / ".knowledge"
+        assert loaded.env_file == user_env.resolve()
+
+        direct = Settings(
+            vault_root=vault,
+            runtime_dir=expected_user_root / ".knowledge",
+            qdrant_url=Settings.DEFAULT_QDRANT_URL,
+            collection_name=DEFAULT_COLLECTION_NAME,
+            dense_model=DEFAULT_DENSE_MODEL,
+            client_name="codex",
+        )
+        assert direct.project_root == expected_user_root
+
+        cli_runtime = cli_mod._resolve_client_runtime()
+        assert cli_runtime.runtime_dir == expected_user_root / ".knowledge"
+
+        # Explicit KNOWLEDGE_PROJECT_ROOT still overrides the wheel default
+        explicit_project = tmp_path / "custom-project"
+        explicit_project.mkdir()
+        monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(explicit_project))
+        overridden = Settings.from_env("codex")
+        assert overridden.project_root == explicit_project.resolve()
+        assert overridden.runtime_dir == explicit_project.resolve() / ".knowledge"
+    finally:
+        os.environ.pop("KNOWLEDGE_VAULT_ROOT", None)
+        os.environ.pop("KNOWLEDGE_PROJECT_ROOT", None)
+
+
+def test_release_manifest_and_mcp_ownership_marker_stay_in_sync():
+    import json
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    server = json.loads((repo_root / "server.json").read_text(encoding="utf-8"))
+    readme = (repo_root / "README.md").read_text(encoding="utf-8")
+
+    pkg_name = pyproject["project"]["name"]
+    pkg_version = pyproject["project"]["version"]
+    assert server["version"] == pkg_version
+    assert len(server["description"]) <= 100
+    assert f"mcp-name: {server['name']}" in readme
+
+    pypi_packages = [p for p in server["packages"] if p["registryType"] == "pypi"]
+    assert len(pypi_packages) == 1
+    assert pypi_packages[0]["identifier"] == pkg_name
+    assert pypi_packages[0]["version"] == pkg_version
+
+
+

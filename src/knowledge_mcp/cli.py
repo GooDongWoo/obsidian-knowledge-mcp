@@ -20,6 +20,7 @@ from .config import (
     Settings,
     _load_env_file,
     normalize_daemon_base_url,
+    resolve_default_project_root,
     resolve_local_connect_host,
 )
 from .qdrant_process import ensure_qdrant
@@ -103,7 +104,7 @@ def _resolve_client_runtime(
     env_file: str | None = None,
     require_remote_url: bool = True,
 ) -> _ClientRuntime:
-    package_project = Path(__file__).resolve().parents[2]
+    package_project = resolve_default_project_root()
     if env_file is not None:
         _load_env_file(package_project, env_file=env_file, override=True)
     elif (os.environ.get("KNOWLEDGE_ENV_FILE") or "").strip():

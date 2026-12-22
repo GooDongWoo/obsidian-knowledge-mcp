@@ -16,6 +16,20 @@ DEFAULT_COLLECTION_NAME = "obsidian_knowledge_v1"
 DEFAULT_DAEMON_HOST = "127.0.0.1"
 DEFAULT_DAEMON_PORT = 28765
 DEFAULT_DAEMON_URL = f"http://{DEFAULT_DAEMON_HOST}:{DEFAULT_DAEMON_PORT}/mcp"
+DEFAULT_USER_RUNTIME_DIRNAME = ".obsidian-knowledge-mcp"
+
+
+def resolve_default_project_root(module_file: Path | None = None) -> Path:
+    """Return the repo root for source checkouts, or a stable user dir for installed wheels."""
+    source_file = Path(module_file if module_file is not None else __file__).resolve()
+    parents = source_file.parents
+    if len(parents) > 2:
+        repo_candidate = parents[2]
+        if (repo_candidate / "pyproject.toml").is_file() and (
+            repo_candidate / "src" / "knowledge_mcp"
+        ).is_dir():
+            return repo_candidate
+    return (Path.home() / DEFAULT_USER_RUNTIME_DIRNAME).resolve()
 
 
 def is_loopback_host(host: str) -> bool:
@@ -183,7 +197,7 @@ def _load_env_file(
     env_project = os.environ.get("KNOWLEDGE_PROJECT_ROOT")
     if env_project:
         candidates.append(Path(env_project).expanduser().resolve() / ".env")
-    package_project = Path(__file__).resolve().parents[2]
+    package_project = resolve_default_project_root()
     if project_dir and project_dir.resolve() != package_project.resolve():
         candidates.append(project_dir.resolve() / ".env")
     candidates.append(Path.cwd().resolve() / ".env")
@@ -321,7 +335,7 @@ class Settings:
         if self.node_role == "main" and self.vault_root is None:
             raise ValueError("vault_root is required when node_role is 'main'")
         if self.project_root is None:
-            object.__setattr__(self, "project_root", Path(__file__).resolve().parents[2])
+            object.__setattr__(self, "project_root", resolve_default_project_root())
         if self.vault_root is not None and self.project_root.resolve() == self.vault_root.resolve():
             raise ValueError("project_root must be outside the Vault root")
         if self.qdrant_native_storage is not None:
@@ -431,7 +445,7 @@ class Settings:
         load_vault_config: bool = True,
         env_file: Path | str | None = None,
     ) -> "Settings":
-        package_project = Path(__file__).resolve().parents[2]
+        package_project = resolve_default_project_root()
         if env_file is not None:
             loaded_env_file = _load_env_file(package_project, env_file=env_file, override=True)
         else:

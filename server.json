@@ -1,0 +1,66 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.GooDongWoo/obsidian-knowledge-mcp",
+  "title": "Obsidian Knowledge MCP",
+  "description": "100% local Obsidian hybrid RAG MCP server with shared daemon, Qdrant BM25, and reranking",
+  "version": "0.1.0",
+  "websiteUrl": "https://goodongwoo.github.io/obsidian-knowledge-mcp/",
+  "repository": {
+    "url": "https://github.com/GooDongWoo/obsidian-knowledge-mcp",
+    "source": "github",
+    "id": "1373460147"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "obsidian-knowledge-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "KNOWLEDGE_VAULT_ROOT",
+          "description": "Absolute path to your local Obsidian Vault directory.",
+          "format": "filepath",
+          "isRequired": true,
+          "placeholder": "/path/to/your/obsidian-vault"
+        },
+        {
+          "name": "KNOWLEDGE_QDRANT_EXECUTABLE",
+          "description": "Absolute path to the native Qdrant 1.19.1 binary (optional if qdrant is on PATH or already running locally).",
+          "format": "filepath",
+          "isRequired": false,
+          "placeholder": "/usr/local/bin/qdrant"
+        },
+        {
+          "name": "KNOWLEDGE_PROJECT_ROOT",
+          "description": "Directory for runtime state (.knowledge/) and optional .env/.knowledge.yaml (defaults to ~/.obsidian-knowledge-mcp for PyPI installs).",
+          "format": "filepath",
+          "isRequired": false,
+          "placeholder": "~/.obsidian-knowledge-mcp"
+        },
+        {
+          "name": "KNOWLEDGE_DENSE_MODEL",
+          "description": "Hugging Face sentence-transformers embedding model ID.",
+          "default": "BAAI/bge-m3",
+          "isRequired": false
+        },
+        {
+          "name": "KNOWLEDGE_RERANKER_MODEL",
+          "description": "Hugging Face CrossEncoder reranker model ID.",
+          "default": "BAAI/bge-reranker-v2-m3",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

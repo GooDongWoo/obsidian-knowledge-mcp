@@ -1,0 +1,191 @@
+name: Release (PyPI, MCP Registry & GitHub)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Verify metadata, run offline tests, and build distributions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install CPU PyTorch and build/test tooling
+        run: |
+          pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]" build twine
+
+      - name: Run offline unit test suite
+        run: pytest -q -m "not qdrant"
+
+      - name: Verify version consistency and MCP ownership token
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import tomllib
+          from pathlib import Path
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pkg_version = pyproject["project"]["version"]
+          pkg_name = pyproject["project"]["name"]
+
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          assert server["version"] == pkg_version, f"server.json version {server['version']} != {pkg_version}"
+          pypi_pkgs = [p for p in server.get("packages", []) if p.get("registryType") == "pypi"]
+          assert len(pypi_pkgs) == 1, "Expected exactly one PyPI package in server.json"
+          assert pypi_pkgs[0]["identifier"] == pkg_name
+          assert pypi_pkgs[0]["version"] == pkg_version
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              expected_tag = f"v{pkg_version}"
+              assert ref_name == expected_tag, f"Git tag {ref_name} != expected {expected_tag}"
+
+          readme = Path("README.md").read_text(encoding="utf-8")
+          expected_marker = f"mcp-name: {server['name']}"
+          assert expected_marker in readme, f"README.md missing '{expected_marker}'"
+          print(f"Verified release metadata for {pkg_name}=={pkg_version} ({server['name']})")
+          PY
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Validate distribution metadata with twine
+        run: twine check dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: verify-and-build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/obsidian-knowledge-mcp/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry (GitHub OIDC)
+    needs: publish-pypi
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.28
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Validate server.json locally
+        run: ./mcp-publisher validate server.json
+
+      - name: Wait for PyPI release visibility
+        timeout-minutes: 10
+        run: |
+          python - <<'PY'
+          import json
+          import time
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          server = json.loads(Path("server.json").read_text(encoding="utf-8"))
+          pkg = next(p for p in server["packages"] if p["registryType"] == "pypi")
+          url = f"https://pypi.org/pypi/{pkg['identifier']}/{pkg['version']}/json"
+          expected_marker = f"mcp-name: {server['name']}"
+          print("Waiting for PyPI release:", url)
+          while True:
+              try:
+                  with urlopen(url, timeout=15) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  desc = data.get("info", {}).get("description", "")
+                  if expected_marker in desc:
+                      print("PyPI release visible with verified mcp-name marker.")
+                      break
+              except HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+              time.sleep(15)
+          PY
+
+      - name: Authenticate to Official MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json to Official MCP Registry
+        run: ./mcp-publisher publish
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify-and-build, publish-pypi]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Create GitHub Release with distribution artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Obsidian Knowledge MCP $GITHUB_REF_NAME" \
+            --generate-notes
