@@ -6,6 +6,7 @@ A single shared local HTTP daemon (`:28765`) serves **Claude Code**, **Claude De
 
 - **GitHub Repository:** [GooDongWoo/obsidian-knowledge-mcp](https://github.com/GooDongWoo/obsidian-knowledge-mcp)
 - **PyPI Package:** [`obsidian-knowledge-mcp`](https://pypi.org/project/obsidian-knowledge-mcp/)
+- **Glama MCP Directory:** [Obsidian Knowledge MCP on Glama](https://glama.ai/mcp/servers/GooDongWoo/obsidian-knowledge-mcp)
 - **LLM Context Files:** [`llms.txt`](https://goodongwoo.github.io/obsidian-knowledge-mcp/llms.txt) · [`llms-full.txt`](https://goodongwoo.github.io/obsidian-knowledge-mcp/llms-full.txt)
 
 ---

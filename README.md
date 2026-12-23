@@ -8,10 +8,11 @@
 [![FastMCP](https://img.shields.io/badge/MCP-FastMCP%204.0.10-orange.svg)](https://github.com/PrefectHQ/fastmcp)
 [![Qdrant](https://img.shields.io/badge/Vector%20Store-Qdrant%20Local-red.svg)](https://qdrant.tech/)
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-0969da.svg)](https://goodongwoo.github.io/obsidian-knowledge-mcp/)
+[![Glama MCP Server](https://glama.ai/mcp/servers/GooDongWoo/obsidian-knowledge-mcp/badges/score.svg)](https://glama.ai/mcp/servers/GooDongWoo/obsidian-knowledge-mcp)
 
 **Obsidian Knowledge MCP** is a **100% local, privacy-preserving RAG and hybrid retrieval MCP server** for Obsidian Vaults—built for high-precision **semantic + BM25 search with Cross-Encoder re-ranking** across Markdown, TXT, and PDF files, **not** a basic Markdown file CRUD wrapper. A single shared HTTP daemon serves **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **Cursor**, **Antigravity**, and direct CLI shells simultaneously without duplicating gigabytes of ML models per client or sending a single byte to third-party cloud APIs.
 
-> **Docs & AI Context:** Browse the [Documentation Site](https://goodongwoo.github.io/obsidian-knowledge-mcp/) or feed [`llms.txt`](https://goodongwoo.github.io/obsidian-knowledge-mcp/llms.txt) directly to your AI assistant.
+> **Docs, Directory & AI Context:** Browse the [Documentation Site](https://goodongwoo.github.io/obsidian-knowledge-mcp/), inspect tools & quality score on the [Glama MCP Server listing](https://glama.ai/mcp/servers/GooDongWoo/obsidian-knowledge-mcp), or feed [`llms.txt`](https://goodongwoo.github.io/obsidian-knowledge-mcp/llms.txt) directly to your AI assistant.
 
 ---
 
