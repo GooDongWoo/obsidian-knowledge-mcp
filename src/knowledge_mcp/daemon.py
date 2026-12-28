@@ -324,20 +324,30 @@ def daemon_logging(
             handler.close()
 
 
+def _read_tail_lines(log_path: Path, limit: int) -> list[str]:
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            return [line.rstrip("\r\n") for line in deque(handle, maxlen=limit)]
+    except FileNotFoundError:
+        return []
+
+
 def read_daemon_log_tail(runtime_dir: Path, limit: int = 100) -> list[str]:
     """Return up to the last ``limit`` lines from ``daemon.log``."""
     if limit <= 0:
         return []
     resolved = Path(runtime_dir).resolve()
+    log_path = resolved / "daemon.log"
     with _ACTIVE_LOG_HANDLER_LOCK:
         handler = _ACTIVE_LOG_HANDLERS.get(resolved)
     if handler is not None:
-        handler.flush()
-    log_path = resolved / "daemon.log"
-    if not log_path.is_file():
-        return []
-    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
-        return [line.rstrip("\r\n") for line in deque(handle, maxlen=limit)]
+        handler.acquire()
+        try:
+            handler.flush()
+            return _read_tail_lines(log_path, limit)
+        finally:
+            handler.release()
+    return _read_tail_lines(log_path, limit)
 
 
 def get_daemon_pid(runtime_dir: Path) -> int | None:

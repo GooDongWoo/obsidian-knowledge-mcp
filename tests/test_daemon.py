@@ -498,6 +498,67 @@ def test_daemon_logging_env_verbose_precedence_and_invalid_fallback(tmp_path, mo
     assert "invalid fallback msg" not in (tmp_path / "env_invalid" / "daemon.log").read_text(encoding="utf-8")
 
 
+def test_read_daemon_log_tail_reads_under_handler_lock_and_handles_file_not_found(tmp_path, monkeypatch):
+    import logging
+    import knowledge_mcp.daemon as daemon
+
+    orig_open = Path.open
+    lock_depth = 0
+    open_depths: list[int] = []
+    flush_depths: list[int] = []
+    log_path = (tmp_path / "daemon.log").resolve()
+
+    def tracked_open(self, *args, **kwargs):
+        if Path(self).resolve() == log_path and (not args or "r" in str(args[0])):
+            open_depths.append(lock_depth)
+        return orig_open(self, *args, **kwargs)
+
+    with daemon.daemon_logging(tmp_path, verbose=True):
+        logging.getLogger("knowledge_mcp.lock").warning("locked read line")
+        handler = daemon._ACTIVE_LOG_HANDLERS[tmp_path.resolve()]
+        orig_acquire = handler.acquire
+        orig_release = handler.release
+        orig_flush = handler.flush
+
+        def tracked_acquire():
+            nonlocal lock_depth
+            orig_acquire()
+            lock_depth += 1
+
+        def tracked_release():
+            nonlocal lock_depth
+            lock_depth -= 1
+            orig_release()
+
+        def tracked_flush():
+            flush_depths.append(lock_depth)
+            orig_flush()
+
+        monkeypatch.setattr(handler, "acquire", tracked_acquire)
+        monkeypatch.setattr(handler, "release", tracked_release)
+        monkeypatch.setattr(handler, "flush", tracked_flush)
+        monkeypatch.setattr(Path, "open", tracked_open)
+
+        tail = daemon.read_daemon_log_tail(tmp_path, limit=10)
+        assert len(tail) == 1
+        assert "locked read line" in tail[0]
+        assert flush_depths and flush_depths[0] >= 1
+        assert open_depths == [1]
+        assert lock_depth == 0
+
+        # Simulate rollover/removal right between existence check and open()
+        def missing_on_open(self, *args, **kwargs):
+            if Path(self).resolve() == log_path and (not args or "r" in str(args[0])):
+                open_depths.append(lock_depth)
+                raise FileNotFoundError(log_path)
+            return orig_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", missing_on_open)
+        assert daemon.read_daemon_log_tail(tmp_path, limit=10) == []
+        assert open_depths == [1, 1]
+        assert lock_depth == 0
+
+
 def test_daemon_failure_log_has_no_exception_payload(settings):
     with patch("knowledge_mcp.daemon.create_daemon_application", side_effect=RuntimeError("sensitive-vault-path")):
         with pytest.raises(RuntimeError, match="sensitive-vault-path"):
