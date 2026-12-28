@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+from collections import deque
 from dataclasses import asdict
 from contextlib import asynccontextmanager, contextmanager
 import errno
@@ -13,12 +14,15 @@ from logging.handlers import RotatingFileHandler
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+import traceback
+from typing import Any, Callable
 import urllib.request
 
 from .auth import AuthIdentity, AuthStore, LoginRateLimiter, SESSION_COOKIE_NAME, current_auth_identity
@@ -26,11 +30,12 @@ from .config import (
     DEFAULT_DAEMON_HOST,
     DEFAULT_DAEMON_PORT,
     Settings,
+    _parse_bool_env,
     is_loopback_host,
     is_wildcard_host,
     resolve_local_connect_host,
 )
-from .optin_logging import OptInErrorTraceLogger, OptInQueryLogger
+from .optin_logging import OptInErrorTraceLogger, OptInQueryLogger, redact_secrets
 from .runtime_settings import RuntimeSettings, RuntimeSettingsStore
 from .service import get_service_manager, spawn_detached
 from .state import async_index_lock, finish_thread, index_lock, positive_env_int, run_blocking
@@ -51,6 +56,17 @@ _EVENT_CODES = {
     "daemon_failed",
     "daemon_idle_shutdown",
 }
+_LIFECYCLE_METADATA_CODES = frozenset({
+    "daemon_starting",
+    "daemon_bind_waiting",
+    "daemon_failed",
+    "daemon_idle_shutdown",
+})
+_STREAM_EVENT_CODES = frozenset({"runtime_stdout", "runtime_stderr"})
+_SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_MAX_STREAM_BUFFER_CHARS = 65536
+_ACTIVE_LOG_HANDLER_LOCK = threading.Lock()
+_ACTIVE_LOG_HANDLERS: dict[Path, logging.Handler] = {}
 
 _BIND_RETRY_ERRNOS = frozenset({errno.EADDRNOTAVAIL, 10049})
 _PUBLIC_AUTH_PATHS = frozenset({"/health", "/dashboard", "/api/auth/login", "/api/auth/logout"})
@@ -62,51 +78,205 @@ _UNAUTHORIZED_HEADERS = [
 ]
 
 
+def _sanitize_identifier(value: object, *, max_len: int = 64) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = _SAFE_IDENT_RE.sub("_", value.strip())[:max_len]
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return None
+    return cleaned
+
+
+def _extract_exception_info(record: logging.LogRecord) -> tuple[str | None, int | None, BaseException | None]:
+    exc: BaseException | None = None
+    exc_type_name: str | None = None
+    if record.exc_info and isinstance(record.exc_info, tuple) and len(record.exc_info) >= 2:
+        exc_type, exc_value = record.exc_info[0], record.exc_info[1]
+        if isinstance(exc_value, BaseException):
+            exc = exc_value
+            exc_type_name = type(exc_value).__name__
+        elif isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+            exc_type_name = exc_type.__name__
+    if exc is None and exc_type_name is None:
+        if isinstance(record.msg, BaseException):
+            exc = record.msg
+            exc_type_name = type(exc).__name__
+        else:
+            extra_exc = getattr(record, "exc", None)
+            if isinstance(extra_exc, BaseException):
+                exc = extra_exc
+                exc_type_name = type(exc).__name__
+    err_no: int | None = None
+    if isinstance(exc, OSError):
+        raw_errno = exc.errno
+        if type(raw_errno) is int:
+            err_no = raw_errno
+        else:
+            raw_winerror = getattr(exc, "winerror", None)
+            if type(raw_winerror) is int:
+                err_no = raw_winerror
+    return exc_type_name, err_no, exc
+
+
 class _EventFormatter(logging.Formatter):
+    def __init__(self, is_verbose: Callable[[], bool] | None = None) -> None:
+        super().__init__()
+        self._is_verbose = is_verbose if is_verbose is not None else (lambda: False)
+
     def format(self, record: logging.LogRecord) -> str:
         code = getattr(record, "event_code", "runtime_message")
         if not isinstance(code, str) or code not in _EVENT_CODES:
             code = "runtime_message"
-        # Never format the message, arguments, logger name or traceback: any
-        # of them may include a query, returned document or filesystem path.
-        return f"{self.formatTime(record)} {logging.getLevelName(record.levelno)} {code}"
+        ts = self.formatTime(record)
+        level = logging.getLevelName(record.levelno)
+        is_stream = code in _STREAM_EVENT_CODES
+
+        if self._is_verbose():
+            msg = record.getMessage()
+            if is_stream:
+                return f"{ts} {level} {code} {redact_secrets(msg)}" if msg else f"{ts} {level} {code}"
+            parts = [f"{ts} {level} {record.name}"]
+            if code != "runtime_message":
+                parts.append(f"[{code}]")
+            if msg:
+                parts.append(redact_secrets(msg))
+            line = " ".join(parts)
+            tb_text = ""
+            if record.exc_info and isinstance(record.exc_info, tuple) and record.exc_info[0] is not None:
+                tb_text = self.formatException(record.exc_info)
+            else:
+                _, _, exc = _extract_exception_info(record)
+                if exc is not None and exc.__traceback__ is not None:
+                    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).rstrip()
+            if tb_text:
+                return f"{line}\n{redact_secrets(tb_text)}"
+            return line
+
+        # Never format the message, arguments, or traceback in default mode:
+        # any of them may include a query, returned document or filesystem path.
+        parts = [ts, level, code]
+        if not is_stream and (record.levelno >= logging.WARNING or code in _LIFECYCLE_METADATA_CODES):
+            logger_name = _sanitize_identifier(record.name)
+            if logger_name:
+                parts.append(f"logger={logger_name}")
+            module_name = _sanitize_identifier(record.module)
+            func_name = _sanitize_identifier(record.funcName) if record.funcName != "<module>" else None
+            if module_name and func_name:
+                parts.append(f"loc={module_name}.{func_name}")
+            exc_name, err_no, _ = _extract_exception_info(record)
+            safe_exc = _sanitize_identifier(exc_name)
+            if safe_exc:
+                parts.append(f"exc={safe_exc}")
+            if type(err_no) is int:
+                parts.append(f"errno={err_no}")
+        return " ".join(parts)
 
 
 class _EventStream(io.TextIOBase):
-    def __init__(self, handler: logging.Handler, code: str, console=None) -> None:
+    def __init__(
+        self,
+        handler: logging.Handler,
+        code: str,
+        console=None,
+        *,
+        is_verbose: Callable[[], bool] | None = None,
+    ) -> None:
         self.handler = handler
         self.code = code
         self.console = console
+        self._is_verbose = is_verbose if is_verbose is not None else (lambda: False)
+        self._lock = threading.Lock()
+        self._buffer = ""
 
     @property
     def encoding(self) -> str:
         return "utf-8"
 
+    def _emit_line(self, line: str, *, include_text: bool) -> None:
+        if not line.strip():
+            return
+        msg = line if include_text else ""
+        record = logging.LogRecord("daemon", logging.INFO, "", 0, msg, (), None)
+        record.event_code = self.code
+        self.handler.handle(record)
+
     def write(self, text: str) -> int:
-        if text.strip():
-            record = logging.LogRecord("daemon", logging.INFO, "", 0, "", (), None)
-            record.event_code = self.code
-            self.handler.handle(record)
+        if not text:
+            return 0
+        verbose = bool(self._is_verbose())
+        lines_to_emit: list[str] = []
+        if verbose:
+            with self._lock:
+                self._buffer += text
+                normalized = self._buffer.replace("\r\n", "\n")
+                if "\n" in normalized:
+                    parts = normalized.split("\n")
+                    self._buffer = parts.pop()
+                    for part in parts:
+                        lines_to_emit.append(part.rsplit("\r", 1)[-1])
+                else:
+                    self._buffer = normalized
+                if len(self._buffer) > _MAX_STREAM_BUFFER_CHARS:
+                    collapsed = self._buffer.rsplit("\r", 1)[-1]
+                    while len(collapsed) > _MAX_STREAM_BUFFER_CHARS:
+                        lines_to_emit.append(collapsed[:_MAX_STREAM_BUFFER_CHARS])
+                        collapsed = collapsed[_MAX_STREAM_BUFFER_CHARS:]
+                    self._buffer = collapsed
+            for line in lines_to_emit:
+                self._emit_line(line, include_text=True)
+        else:
+            with self._lock:
+                self._buffer = ""
+            self._emit_line(text, include_text=False)
         if self.console is not None:
             self.console.write(text)
         return len(text)
 
     def flush(self) -> None:
+        remainder = ""
+        verbose = bool(self._is_verbose())
+        with self._lock:
+            if self._buffer:
+                if verbose:
+                    remainder = self._buffer.replace("\r\n", "\n").rsplit("\r", 1)[-1]
+                self._buffer = ""
+        if remainder:
+            self._emit_line(remainder, include_text=True)
         self.handler.flush()
         if self.console is not None:
             self.console.flush()
 
 
 @contextmanager
-def daemon_logging(runtime_dir: Path, *, console: bool = False):
+def daemon_logging(
+    runtime_dir: Path,
+    *,
+    console: bool = False,
+    verbose: bool | None = None,
+    runtime_settings_store: RuntimeSettingsStore | None = None,
+):
     """Bound logs in the child process, including writes from third parties."""
+    runtime_dir = Path(runtime_dir)
     runtime_dir.mkdir(parents=True, exist_ok=True)
+    resolved_runtime_dir = runtime_dir.resolve()
+    if runtime_settings_store is not None:
+        is_verbose: Callable[[], bool] = lambda: bool(runtime_settings_store.get().daemon_log_verbose)
+    elif verbose is not None:
+        fixed_verbose = bool(verbose)
+        is_verbose = lambda: fixed_verbose
+    else:
+        try:
+            env_verbose = _parse_bool_env("KNOWLEDGE_DAEMON_LOG_VERBOSE", False)
+        except ValueError:
+            env_verbose = False
+        is_verbose = lambda: env_verbose
+
     handler = RotatingFileHandler(
         runtime_dir / "daemon.log", encoding="utf-8",
         maxBytes=positive_env_int("KNOWLEDGE_DAEMON_LOG_MAX_BYTES", 1048576),
         backupCount=positive_env_int("KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT", 3),
     )
-    handler.setFormatter(_EventFormatter())
+    handler.setFormatter(_EventFormatter(is_verbose=is_verbose))
     root = logging.getLogger()
     loggers = [root] + [logger for logger in logging.root.manager.loggerDict.values()
                         if isinstance(logger, logging.Logger)]
@@ -118,8 +288,13 @@ def daemon_logging(runtime_dir: Path, *, console: bool = False):
     root.addHandler(handler)
     if console:
         root.addHandler(logging.StreamHandler(stderr))
-    sys.stdout = _EventStream(handler, "runtime_stdout", stdout if console else None)
-    sys.stderr = _EventStream(handler, "runtime_stderr", stderr if console else None)
+    stdout_stream = _EventStream(handler, "runtime_stdout", stdout if console else None, is_verbose=is_verbose)
+    stderr_stream = _EventStream(handler, "runtime_stderr", stderr if console else None, is_verbose=is_verbose)
+    sys.stdout = stdout_stream
+    sys.stderr = stderr_stream
+    with _ACTIVE_LOG_HANDLER_LOCK:
+        previous_handler = _ACTIVE_LOG_HANDLERS.get(resolved_runtime_dir)
+        _ACTIVE_LOG_HANDLERS[resolved_runtime_dir] = handler
     try:
         yield
     finally:
@@ -134,7 +309,35 @@ def daemon_logging(runtime_dir: Path, *, console: bool = False):
             if isinstance(logger, logging.Logger) and logger not in previous_loggers:
                 logger.handlers = [item for item in logger.handlers
                                    if not isinstance(getattr(item, "stream", None), _EventStream)]
-        handler.close()
+        try:
+            try:
+                stdout_stream.flush()
+            finally:
+                stderr_stream.flush()
+        finally:
+            with _ACTIVE_LOG_HANDLER_LOCK:
+                if _ACTIVE_LOG_HANDLERS.get(resolved_runtime_dir) is handler:
+                    if previous_handler is None:
+                        _ACTIVE_LOG_HANDLERS.pop(resolved_runtime_dir, None)
+                    else:
+                        _ACTIVE_LOG_HANDLERS[resolved_runtime_dir] = previous_handler
+            handler.close()
+
+
+def read_daemon_log_tail(runtime_dir: Path, limit: int = 100) -> list[str]:
+    """Return up to the last ``limit`` lines from ``daemon.log``."""
+    if limit <= 0:
+        return []
+    resolved = Path(runtime_dir).resolve()
+    with _ACTIVE_LOG_HANDLER_LOCK:
+        handler = _ACTIVE_LOG_HANDLERS.get(resolved)
+    if handler is not None:
+        handler.flush()
+    log_path = resolved / "daemon.log"
+    if not log_path.is_file():
+        return []
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        return [line.rstrip("\r\n") for line in deque(handle, maxlen=limit)]
 
 
 def get_daemon_pid(runtime_dir: Path) -> int | None:

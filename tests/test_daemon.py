@@ -301,9 +301,7 @@ def test_daemon_logging_rotates_during_one_process_without_sensitive_text(tmp_pa
     import sys
     import knowledge_mcp.daemon as daemon
 
-    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_MAX_BYTES", "256")
-    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT", "2")
-    with daemon.daemon_logging(tmp_path):
+    def _emit_sample_logs():
         for _ in range(100):
             logging.getLogger("third_party").error("sensitive-query and private/path.md")
             print("sensitive-document", file=sys.stderr)
@@ -312,14 +310,192 @@ def test_daemon_logging_rotates_during_one_process_without_sensitive_text(tmp_pa
         except RuntimeError:
             logging.exception("sensitive-error")
         logging.error("ignored", extra={"event_code": "sensitive"})
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_MAX_BYTES", "256")
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT", "2")
+    with daemon.daemon_logging(tmp_path):
+        _emit_sample_logs()
     files = sorted(tmp_path.glob("daemon.log*"))
     assert len(files) == 3
     assert all(path.stat().st_size <= 256 for path in files)
     stored = "".join(path.read_text(encoding="utf-8") for path in files)
     assert "runtime_message" in stored
     assert "runtime_stderr" in stored
+    assert "logger=third_party" in stored
+    assert "exc=RuntimeError" in stored
     assert "sensitive" not in stored
     assert "private/path.md" not in stored
+
+
+def test_daemon_logging_default_mode_records_safe_metadata_for_warning_and_error(tmp_path):
+    import errno
+    import logging
+    import knowledge_mcp.daemon as daemon
+
+    class _WinErrorOnlyOSError(OSError):
+        def __init__(self, message: str, winerror: int) -> None:
+            super().__init__(message)
+            self.errno = None
+            self.winerror = winerror
+
+    def _emit_default_cases():
+        access_logger = logging.getLogger("uvicorn.access")
+        prev_level = access_logger.level
+        access_logger.setLevel(logging.INFO)
+        try:
+            access_logger.info("GET /search?q=secret-query 200")
+        finally:
+            access_logger.setLevel(prev_level)
+
+        logging.getLogger("uvicorn.error").error(
+            OSError(10048, "Only one usage of each socket address (C:/Users/secret)")
+        )
+        try:
+            raise OSError(errno.EACCES, "denied C:/Users/private.md")
+        except OSError:
+            logging.getLogger("knowledge_mcp.test_comp").exception("failed reading secret path")
+
+        logging.getLogger("knowledge_mcp.daemon").warning(
+            "secret startup payload",
+            extra={"event_code": "daemon_starting"},
+        )
+        logging.getLogger("uvicorn.error").error(
+            _WinErrorOnlyOSError("bind blocked C:/Users/secret", 10048)
+        )
+
+    with daemon.daemon_logging(tmp_path):
+        _emit_default_cases()
+
+    lines = (tmp_path / "daemon.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 5
+
+    # Normal INFO stays compact
+    assert lines[0].endswith(" INFO runtime_message")
+    assert "logger=" not in lines[0]
+    assert "loc=" not in lines[0]
+
+    # Uvicorn Server.startup() style: OSError passed as record.msg with exc_info=None
+    assert " ERROR runtime_message logger=uvicorn.error loc=test_daemon._emit_default_cases exc=OSError errno=10048" in lines[1]
+
+    # Standard logging.exception() with OSError(errno.EACCES, ...) (Python constructs PermissionError subclass)
+    assert (
+        f" ERROR runtime_message logger=knowledge_mcp.test_comp loc=test_daemon._emit_default_cases "
+        f"exc=PermissionError errno={errno.EACCES}" in lines[2]
+    )
+
+    # Lifecycle event at WARNING
+    assert " WARNING daemon_starting logger=knowledge_mcp.daemon loc=test_daemon._emit_default_cases" in lines[3]
+
+    # Windows winerror fallback when errno is None
+    assert " ERROR runtime_message logger=uvicorn.error loc=test_daemon._emit_default_cases exc=_WinErrorOnlyOSError errno=10048" in lines[4]
+
+    stored = "\n".join(lines)
+    for forbidden in (
+        "secret-query",
+        "Only one usage",
+        "C:/Users/secret",
+        "C:/Users/private.md",
+        "failed reading secret path",
+        "secret startup payload",
+        "bind blocked",
+        "Traceback",
+    ):
+        assert forbidden not in stored
+
+
+def test_daemon_logging_verbose_mode_records_redacted_messages_tracebacks_and_streams(tmp_path):
+    import logging
+    import sys
+    import knowledge_mcp.daemon as daemon
+
+    with daemon.daemon_logging(tmp_path, verbose=True):
+        logging.getLogger("uvicorn.error").error(
+            OSError(10048, "bind failed Authorization: Bearer kmcp_secret_123")
+        )
+        try:
+            err_msg = (
+                "boom\n"
+                "Cookie: kmcp_session=v1.abc.def\n"
+                '{"password": "my-pw"}\n'
+                "Bearer tok_999"
+            )
+            raise RuntimeError(err_msg)
+        except RuntimeError:
+            logging.getLogger("knowledge_mcp.test_comp").exception("request failed")
+        print("hello verbose stdout kmcp_stdout_secret")
+        sys.stdout.write("crlf line 1\r\ncrlf line 2\r\n")
+        sys.stderr.write("Loading: 10%\rLoading: 50%\rLoading: 100%\n")
+        sys.stderr.write("trailing without newline")
+
+    stored = (tmp_path / "daemon.log").read_text(encoding="utf-8")
+    lines = stored.splitlines()
+
+    assert any(
+        "uvicorn.error" in line and "bind failed" in line and "Authorization: [REDACTED]" in line
+        for line in lines
+    )
+    assert "Traceback (most recent call last):" in stored
+    assert "Cookie: [REDACTED]" in stored
+    assert '"password": "[REDACTED]"' in stored
+    assert "Bearer [REDACTED]" in stored
+    assert any("runtime_stdout hello verbose stdout [REDACTED]" in line for line in lines)
+    assert any(line.endswith("runtime_stdout crlf line 1") for line in lines)
+    assert any(line.endswith("runtime_stdout crlf line 2") for line in lines)
+    assert any(line.endswith("runtime_stderr Loading: 100%") for line in lines)
+    assert "Loading: 10%" not in stored
+    assert "Loading: 50%" not in stored
+    assert any(line.endswith("runtime_stderr trailing without newline") for line in lines)
+
+    for secret in ("kmcp_secret_123", "v1.abc.def", "my-pw", "tok_999", "kmcp_stdout_secret"):
+        assert secret not in stored
+
+
+def test_daemon_logging_switches_verbose_live_via_runtime_settings_store(tmp_path):
+    import logging
+    import knowledge_mcp.daemon as daemon
+    from knowledge_mcp.runtime_settings import RuntimeSettings, RuntimeSettingsStore
+
+    assert daemon.read_daemon_log_tail(tmp_path) == []
+    assert daemon.read_daemon_log_tail(tmp_path, limit=0) == []
+
+    store = RuntimeSettingsStore(tmp_path, defaults=RuntimeSettings(daemon_log_verbose=False))
+    with daemon.daemon_logging(tmp_path, runtime_settings_store=store):
+        logging.getLogger("knowledge_mcp.live").warning("hidden default payload")
+        store.update(daemon_log_verbose=True)
+        logging.getLogger("knowledge_mcp.live").warning("visible verbose payload kmcp_live_secret")
+        store.update(daemon_log_verbose=False)
+        logging.getLogger("knowledge_mcp.live").warning("hidden again payload")
+
+        tail = daemon.read_daemon_log_tail(tmp_path, limit=10)
+        assert len(tail) == 3
+        assert "hidden default payload" not in tail[0]
+        assert "logger=knowledge_mcp.live" in tail[0]
+        assert "visible verbose payload [REDACTED]" in tail[1]
+        assert "kmcp_live_secret" not in tail[1]
+        assert "hidden again payload" not in tail[2]
+        assert "logger=knowledge_mcp.live" in tail[2]
+
+    assert daemon.read_daemon_log_tail(tmp_path, limit=0) == []
+    assert len(daemon.read_daemon_log_tail(tmp_path, limit=2)) == 2
+
+
+def test_daemon_logging_env_verbose_precedence_and_invalid_fallback(tmp_path, monkeypatch):
+    import logging
+    import knowledge_mcp.daemon as daemon
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", "true")
+    with daemon.daemon_logging(tmp_path / "env_on"):
+        logging.getLogger("knowledge_mcp.env").warning("env verbose msg")
+    with daemon.daemon_logging(tmp_path / "explicit_off", verbose=False):
+        logging.getLogger("knowledge_mcp.env").warning("explicit off msg")
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", "not-a-bool")
+    with daemon.daemon_logging(tmp_path / "env_invalid"):
+        logging.getLogger("knowledge_mcp.env").warning("invalid fallback msg")
+
+    assert "env verbose msg" in (tmp_path / "env_on" / "daemon.log").read_text(encoding="utf-8")
+    assert "explicit off msg" not in (tmp_path / "explicit_off" / "daemon.log").read_text(encoding="utf-8")
+    assert "invalid fallback msg" not in (tmp_path / "env_invalid" / "daemon.log").read_text(encoding="utf-8")
 
 
 def test_daemon_failure_log_has_no_exception_payload(settings):
