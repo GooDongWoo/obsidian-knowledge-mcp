@@ -65,14 +65,16 @@ A single policy controls both the PyTorch embedding model and the Cross-Encoder 
   - Historical index runs: 30 days / 1,000 rows (`KNOWLEDGE_INDEX_RETENTION_DAYS`, `KNOWLEDGE_INDEX_MAX_ROWS`), always retaining the newest run per collection
   - File manifests remain durable and grow proportionally with your Vault.
 
-### 4.2 `daemon.log` (Structured Event Codes Only)
+### 4.2 `daemon.log` (Privacy-Preserving Metadata by Default; Opt-In Verbose Mode)
 - Rotates in-process at `1 MiB` keeping `3` numbered backups (`KNOWLEDGE_DAEMON_LOG_MAX_BYTES`, `KNOWLEDGE_DAEMON_LOG_BACKUP_COUNT`).
-- Persisted records contain only timestamp, severity, and stable event codes—arbitrary library output, raw queries, paths, and tracebacks are discarded.
+- **Default mode (`KNOWLEDGE_DAEMON_LOG_VERBOSE=false`)**: Persisted records contain timestamp, severity, and stable event codes (`runtime_message`, `runtime_stdout`, `runtime_stderr`, `daemon_starting`, `daemon_bind_waiting`, `daemon_failed`, `daemon_idle_shutdown`). On `WARNING+` records and lifecycle events, safe sanitized metadata (`logger`, `loc`, `exc`, `errno` when available) is appended—never raw queries, document content, filesystem paths, arbitrary message bodies, or tracebacks.
+- **Opt-in verbose mode (`KNOWLEDGE_DAEMON_LOG_VERBOSE=true`)**: Can be set in `.env` or toggled live in `/dashboard` (`Daemon Verbose Log (daemon.log)`, persisted atomically in `.knowledge/runtime-settings.json`). Writes secret-redacted runtime log messages, tracebacks, and line-buffered `stdout`/`stderr` directly into `.knowledge/daemon.log`.
+- **Role boundary with `error-trace.log`**: `daemon.log` captures process-wide lifecycle, Uvicorn/FastMCP server binding, third-party library logs, and `stdout`/`stderr` streams, whereas `error-trace.log` records structured per-operation application tracebacks (`operation`, `client_label`, `path`).
 - Foreground `daemon run` still prints console diagnostics.
 
 ### 4.3 Opt-In Diagnostic Logging (Disabled by Default)
-- Disabled by default (`KNOWLEDGE_QUERY_LOG_ENABLED=false`, `KNOWLEDGE_ERROR_TRACE_LOG_ENABLED=false`).
-- Can be toggled persistently at runtime from `/dashboard` or via `.env`. Writes redacted JSONL/trace logs to `.knowledge/query.jsonl` and `.knowledge/error-trace.log` with secret scrubbing and size rotation. See [Remote Access, Firewall & Security Guide](../guides/remote-access-and-security.md).
+- Disabled by default (`KNOWLEDGE_QUERY_LOG_ENABLED=false`, `KNOWLEDGE_ERROR_TRACE_LOG_ENABLED=false`, `KNOWLEDGE_DAEMON_LOG_VERBOSE=false`).
+- Can be toggled persistently at runtime from `/dashboard` (via `.knowledge/runtime-settings.json`) or configured via `.env`. Query logs and per-operation tracebacks write secret-redacted entries to `.knowledge/query.jsonl` and `.knowledge/error-trace.log` with size rotation, while `Daemon Verbose Log` expands `.knowledge/daemon.log` with secret-redacted runtime logs, tracebacks, and `stdout`/`stderr`. The `/dashboard` `Recent Logs` viewer exposes `Query Log`, `Error Trace Log`, and `Daemon Log` tabs. See [Remote Access, Firewall & Security Guide](../guides/remote-access-and-security.md).
 
 ---
 

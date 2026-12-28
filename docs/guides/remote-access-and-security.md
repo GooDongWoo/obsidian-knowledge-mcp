@@ -239,23 +239,23 @@ Served directly by the FastMCP HTTP app with zero external frontend build or Nod
 - **Session Login**: Authenticates with the `auth set-password` password and issues a signed `HttpOnly; SameSite=Strict` session cookie.
 - **Status & Sync**: Shows daemon state (`starting`/`indexing`/`ready`/`error`), `node_role`, `bind_host`, `allowed_hosts`, model precision/point counts, and a manual `Sync Now` trigger.
 - **Per-Device Token Revocation**: Lists active client tokens (`label`, `created_at`, `last_used_at`) and lets you revoke individual lost or retired devices immediately.
-- **Persistent Opt-In Log Toggles & Viewer**: Enables/disables Query Log and Error Trace Log live (persisted atomically in `.knowledge/runtime-settings.json` across restarts) and displays recent entries in the browser.
+- **Persistent Opt-In Log Toggles & Viewer**: Enables/disables Query Log (`query.jsonl`), Error Trace Log (`error-trace.log`), and Daemon Verbose Log (`daemon.log`) live (persisted atomically in `.knowledge/runtime-settings.json` across restarts) and displays recent entries across the **Query Log**, **Error Trace Log**, and **Daemon Log** viewer tabs in the browser.
 
 ---
 
 ## 6. Opt-In Diagnostic Logging & Privacy Invariants
 
-By default (`false`), **no raw query text or Python tracebacks are written to disk**. Enable opt-in logs only when debugging or observing remote traffic.
+By default (`false`), **no raw query text, arbitrary runtime messages, or Python tracebacks are written to disk**. Enable opt-in logs only when debugging or observing remote traffic.
 
 | File | Default | Recorded Fields | Retention / Rotation |
 | :--- | :--- | :--- | :--- |
 | **`.knowledge/state.sqlite3`** | Always on | Query timestamp, latency, result count, rerank requested/applied, stable error code (never raw query, path, or body) | 30 days / 10,000 rows |
-| **`.knowledge/daemon.log`** | Always on | Timestamp, severity, fixed `event_code` (never raw queries, paths, or tracebacks) | 1 MiB × 3 backups |
+| **`.knowledge/daemon.log`** | Always on (`KNOWLEDGE_DAEMON_LOG_VERBOSE=false`) | **Default**: Timestamp, severity, event code, plus safe metadata (`logger`, `loc`, `exc`, `errno`) on `WARNING+` and lifecycle events (never raw queries, document content, paths, or tracebacks).<br>**Opt-in verbose (`true`)**: Adds secret-redacted runtime messages, tracebacks, and line-buffered `stdout`/`stderr` (process-wide lifecycle, Uvicorn/FastMCP server binding, third-party libraries). | `KNOWLEDGE_DAEMON_LOG_MAX_BYTES` (1 MiB) × 3 backups |
 | **`.knowledge/query.jsonl`** | **Opt-In (`false`)** | Timestamp, `client_label`, `token_id`, `transport`, query & filters, result count, elapsed ms | `KNOWLEDGE_QUERY_LOG_MAX_BYTES` (5 MiB) × 3 backups |
-| **`.knowledge/error-trace.log`** | **Opt-In (`false`)** | Timestamp, `operation`, `client_label`, `path`, exception traceback | `KNOWLEDGE_ERROR_TRACE_LOG_MAX_BYTES` (2 MiB) × 3 backups |
+| **`.knowledge/error-trace.log`** | **Opt-In (`false`)** | Timestamp, `operation`, `client_label`, `path`, structured per-operation application exception traceback (distinct from `daemon.log`'s process-wide/library/server/stream output) | `KNOWLEDGE_ERROR_TRACE_LOG_MAX_BYTES` (2 MiB) × 3 backups |
 
-- **Automatic Secret Redaction**: Even when opt-in logging is enabled, `Authorization:` headers, `Bearer ...`, `kmcp_...` tokens, and JSON `"password"` fields are scrubbed to `[REDACTED]` before hitting disk.
-- **Core Invariants Preserved**: Enabling opt-in logs never changes the payload-free guarantees of `state.sqlite3` or `daemon.log`.
+- **Automatic Secret Redaction**: Even when opt-in logging or `KNOWLEDGE_DAEMON_LOG_VERBOSE=true` is enabled, `Authorization:` headers, `Cookie:` / `Set-Cookie:` headers, `kmcp_session=` session cookies, `Bearer ...`, `kmcp_...` tokens, and JSON `"password"` fields are scrubbed to `[REDACTED]` before hitting disk.
+- **Core Invariants Preserved**: Enabling opt-in logs never changes the payload-free guarantees of `state.sqlite3`, and leaving `KNOWLEDGE_DAEMON_LOG_VERBOSE=false` keeps `daemon.log` free of query text, document content, paths, and tracebacks.
 
 ---
 
