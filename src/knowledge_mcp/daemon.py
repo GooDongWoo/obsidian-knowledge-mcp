@@ -7,6 +7,7 @@ from dataclasses import asdict
 from contextlib import asynccontextmanager, contextmanager
 import errno
 from http.cookies import CookieError, SimpleCookie
+import inspect
 import io
 import json
 import logging
@@ -413,6 +414,33 @@ def wait_for_bind_address(
             sleep(min(retry_interval, remaining))
 
 
+def verify_bind_port_available(host: str, port: int) -> None:
+    """Fail fast before lifespan/bootstrap when the target bind port is occupied."""
+    clean_host = (host or "").strip()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        clean_host = clean_host[1:-1]
+    infos = socket.getaddrinfo(
+        clean_host or "127.0.0.1",
+        port,
+        type=socket.SOCK_STREAM,
+        flags=socket.AI_PASSIVE,
+    )
+    seen: set[tuple[int, Any]] = set()
+    for af, socktype, proto, _, sockaddr in infos:
+        key = (af, sockaddr)
+        if key in seen:
+            continue
+        seen.add(key)
+        with socket.socket(af, socktype, proto) as sock:
+            if sys.platform == "win32":
+                exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+
+
 def ensure_bind_auth_policy(host: str, auth_store: AuthStore) -> None:
     """Refuse to expose a non-loopback listener when authentication is unconfigured."""
     if not is_loopback_host(host) and not auth_store.is_configured():
@@ -520,6 +548,7 @@ def _start_daemon_locked(settings: Settings, port: int, host: str, timeout: floa
     env["KNOWLEDGE_BIND_RETRY_INTERVAL"] = str(settings.bind_retry_interval)
     env["KNOWLEDGE_QUERY_LOG_ENABLED"] = "true" if settings.query_log_enabled else "false"
     env["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] = "true" if settings.error_trace_log_enabled else "false"
+    env["KNOWLEDGE_DAEMON_LOG_VERBOSE"] = "true" if settings.daemon_log_verbose else "false"
     if settings.env_file is not None:
         env["KNOWLEDGE_ENV_FILE"] = str(settings.env_file)
     else:
@@ -635,16 +664,34 @@ def run_daemon(
         and os.environ.get("KNOWLEDGE_DAEMON_BACKGROUND") != "1"
         and sys.stderr is not None
     )
-    with daemon_logging(settings.runtime_dir, console=use_console):
+    runtime_settings_store = RuntimeSettingsStore(
+        settings.runtime_dir,
+        defaults=RuntimeSettings(
+            query_log_enabled=settings.query_log_enabled,
+            error_trace_log_enabled=settings.error_trace_log_enabled,
+            daemon_log_verbose=settings.daemon_log_verbose,
+        ),
+    )
+    with daemon_logging(
+        settings.runtime_dir,
+        console=use_console,
+        runtime_settings_store=runtime_settings_store,
+    ):
         try:
             logging.getLogger(__name__).warning("", extra={"event_code": "daemon_starting"})
-            _run_daemon(settings, host, port)
+            _run_daemon(settings, host, port, runtime_settings_store=runtime_settings_store)
         except BaseException:
-            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"})
+            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"}, exc_info=True)
             raise
 
 
-def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int = DEFAULT_DAEMON_PORT) -> None:
+def _run_daemon(
+    settings: Settings,
+    host: str = DEFAULT_DAEMON_HOST,
+    port: int = DEFAULT_DAEMON_PORT,
+    *,
+    runtime_settings_store: RuntimeSettingsStore | None = None,
+) -> None:
     """Open HTTP first; the lifespan owns initialization and shared models."""
 
     pid_path = settings.runtime_dir / "daemon.pid"
@@ -661,7 +708,17 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
     atexit.register(cleanup_pid)
 
     try:
-        application = create_daemon_application(settings)
+        create_kwargs: dict[str, Any] = {}
+        if runtime_settings_store is not None:
+            params = inspect.signature(create_daemon_application).parameters
+            param = params.get("runtime_settings_store")
+            accepts_store = (
+                param is not None
+                and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_store:
+                create_kwargs["runtime_settings_store"] = runtime_settings_store
+        application = create_daemon_application(settings, **create_kwargs)
         ensure_bind_auth_policy(host, application.auth_store)
         wait_for_bind_address(
             host,
@@ -669,6 +726,8 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
             retry_seconds=settings.bind_retry_seconds,
             retry_interval=settings.bind_retry_interval,
         )
+        if is_loopback_host(host) or is_wildcard_host(host):
+            verify_bind_port_available(host, port)
         mcp = application.mcp
 
         import threading
@@ -679,6 +738,7 @@ def _run_daemon(settings: Settings, host: str = DEFAULT_DAEMON_HOST, port: int =
             "host": host,
             "port": port,
             "path": "/mcp",
+            "uvicorn_config": {"log_config": None},
         }
         if "*" in allowed:
             run_kwargs["host_origin_protection"] = False
@@ -927,7 +987,7 @@ class _DaemonRuntime:
             raise
         except Exception as exc:
             self.status.update(state="error", phase="idle", last_error="bootstrap_failed")
-            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"})
+            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"}, exc_info=True)
             error_logger = getattr(getattr(self, "application", None), "error_logger", None)
             if error_logger is not None:
                 try:
@@ -1001,7 +1061,7 @@ class _DaemonRuntime:
                               status="partial", error_code=code)
         except Exception:
             # A broken state DB must not mask cancellation or the primary error.
-            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"})
+            logging.getLogger(__name__).error("", extra={"event_code": "daemon_failed"}, exc_info=True)
 
     @asynccontextmanager
     async def lifespan(self, mcp):
@@ -1048,6 +1108,7 @@ def create_daemon_application(
     idle_timeout_seconds: float | None = None,
     idle_poll_interval: float | None = None,
     on_idle_shutdown: Any = None,
+    runtime_settings_store: RuntimeSettingsStore | None = None,
 ):
     """Register tools/health without touching Qdrant, models or the state DB."""
     from .dashboard import register_dashboard_and_auth_routes
@@ -1065,12 +1126,17 @@ def create_daemon_application(
     application.daemon_runtime = runtime
     application.auth_store = AuthStore(settings.runtime_dir, static_token=settings.api_token)
     application.login_rate_limiter = LoginRateLimiter()
-    application.runtime_settings_store = RuntimeSettingsStore(
-        settings.runtime_dir,
-        defaults=RuntimeSettings(
-            query_log_enabled=settings.query_log_enabled,
-            error_trace_log_enabled=settings.error_trace_log_enabled,
-        ),
+    application.runtime_settings_store = (
+        runtime_settings_store
+        if runtime_settings_store is not None
+        else RuntimeSettingsStore(
+            settings.runtime_dir,
+            defaults=RuntimeSettings(
+                query_log_enabled=settings.query_log_enabled,
+                error_trace_log_enabled=settings.error_trace_log_enabled,
+                daemon_log_verbose=settings.daemon_log_verbose,
+            ),
+        )
     )
     application.query_logger = OptInQueryLogger(
         settings.runtime_dir,

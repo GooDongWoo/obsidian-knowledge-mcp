@@ -282,7 +282,8 @@ def test_run_daemon_registers_tools_and_runs_streamable_http(settings):
 
     with patch("knowledge_mcp.cli.ensure_qdrant"), \
          patch("knowledge_mcp.cli._dependencies", return_value=(FakeStore(), MagicMock(), {"m": FakeIndexer()})), \
-         patch("knowledge_mcp.daemon.create_application") as mock_create_app:
+         patch("knowledge_mcp.daemon.create_application") as mock_create_app, \
+         patch("knowledge_mcp.daemon.verify_bind_port_available"):
         mock_create_app.return_value = MagicMock(mcp=mcp_mock)
         run_daemon(settings)
 
@@ -565,6 +566,9 @@ def test_daemon_failure_log_has_no_exception_payload(settings):
             run_daemon(settings)
     stored = (settings.runtime_dir / "daemon.log").read_text(encoding="utf-8")
     assert "daemon_failed" in stored
+    assert "logger=knowledge_mcp.daemon" in stored
+    assert "loc=daemon.run_daemon" in stored
+    assert "exc=RuntimeError" in stored
     assert "sensitive" not in stored
 
 
@@ -794,7 +798,7 @@ def test_run_daemon_disables_console_when_background_or_stderr_none(settings, mo
     from contextlib import contextmanager
 
     @contextmanager
-    def fake_daemon_logging(runtime_dir, *, console=False):
+    def fake_daemon_logging(runtime_dir, *, console=False, **kwargs):
         console_values.append(console)
         yield
 
@@ -917,6 +921,7 @@ def test_run_daemon_injects_idle_middleware_and_restores_sigterm_handler(setting
 
     monkeypatch.setattr(application.mcp, "run", fake_run)
     monkeypatch.setattr(daemon, "create_daemon_application", lambda _: application)
+    monkeypatch.setattr(daemon, "verify_bind_port_available", lambda host, port: None)
 
     sentinel_handler = lambda *_: None
     original_sigterm = signal.signal(signal.SIGTERM, sentinel_handler)
@@ -1353,6 +1358,7 @@ def test_run_daemon_wires_allowed_hosts_wildcard_and_middleware(tmp_path, monkey
     captured2: dict[str, object] = {}
     monkeypatch.setattr(app2.mcp, "run", lambda **kw: captured2.update(kw))
     monkeypatch.setattr(daemon, "create_daemon_application", lambda _: app2)
+    monkeypatch.setattr(daemon, "verify_bind_port_available", lambda host, port: None)
 
     daemon._run_daemon(wildcard_settings, host="0.0.0.0", port=28765)
 
@@ -1392,6 +1398,7 @@ def test_start_daemon_process_propagates_remote_and_logging_env_vars(tmp_path, m
         bind_retry_interval=3.0,
         query_log_enabled=True,
         error_trace_log_enabled=True,
+        daemon_log_verbose=True,
         env_file=env_file,
     )
     plain_settings = Settings.from_paths(vault_root=vault, project_root=project)
@@ -1414,6 +1421,7 @@ def test_start_daemon_process_propagates_remote_and_logging_env_vars(tmp_path, m
     assert env0["KNOWLEDGE_BIND_RETRY_INTERVAL"] == "3.0"
     assert env0["KNOWLEDGE_QUERY_LOG_ENABLED"] == "true"
     assert env0["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] == "true"
+    assert env0["KNOWLEDGE_DAEMON_LOG_VERBOSE"] == "true"
     assert env0["KNOWLEDGE_ENV_FILE"] == str(env_file)
 
     env1 = captured_envs[1]
@@ -1424,6 +1432,7 @@ def test_start_daemon_process_propagates_remote_and_logging_env_vars(tmp_path, m
     assert "KNOWLEDGE_ENV_FILE" not in env1
     assert env1["KNOWLEDGE_QUERY_LOG_ENABLED"] == "false"
     assert env1["KNOWLEDGE_ERROR_TRACE_LOG_ENABLED"] == "false"
+    assert env1["KNOWLEDGE_DAEMON_LOG_VERBOSE"] == "false"
 
 
 @pytest.mark.anyio
@@ -1613,3 +1622,96 @@ async def test_lifespan_closes_optin_loggers_even_when_qdrant_client_close_raise
     assert closed == ["query", "error"]
     assert application.query_logger._file._handler is None
     assert application.error_logger._file._handler is None
+
+
+def test_verify_bind_port_available_fails_fast_on_occupied_loopback_port():
+    import socket
+    import knowledge_mcp.daemon as daemon
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = occupied.getsockname()[1]
+        with pytest.raises(OSError):
+            daemon.verify_bind_port_available("127.0.0.1", busy_port)
+
+
+def test_run_daemon_fails_fast_on_port_conflict_before_mcp_run_and_logs_errno(settings):
+    import socket
+
+    mcp_mock = MagicMock()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        busy_port = occupied.getsockname()[1]
+        with patch("knowledge_mcp.daemon.create_application", return_value=MagicMock(mcp=mcp_mock)):
+            with pytest.raises(OSError):
+                run_daemon(settings, host="127.0.0.1", port=busy_port)
+
+    mcp_mock.run.assert_not_called()
+    stored = (settings.runtime_dir / "daemon.log").read_text(encoding="utf-8")
+    assert "daemon_failed" in stored
+    assert "exc=OSError" in stored
+    assert "errno=" in stored
+
+
+def test_run_daemon_honors_persisted_runtime_settings_verbose_from_boot(settings):
+    from knowledge_mcp.runtime_settings import RuntimeSettingsStore
+
+    RuntimeSettingsStore(settings.runtime_dir).update(daemon_log_verbose=True)
+    with patch("knowledge_mcp.daemon.create_daemon_application", side_effect=RuntimeError("boot-detail-visible")):
+        with pytest.raises(RuntimeError, match="boot-detail-visible"):
+            run_daemon(settings)
+
+    stored = (settings.runtime_dir / "daemon.log").read_text(encoding="utf-8")
+    assert "daemon_failed" in stored
+    assert "boot-detail-visible" in stored
+    assert "Traceback (most recent call last):" in stored
+
+
+def test_run_daemon_routes_uvicorn_logging_to_root(settings, monkeypatch):
+    import knowledge_mcp.daemon as daemon
+
+    application = daemon.create_daemon_application(settings)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(application.mcp, "run", lambda **kw: captured.update(kw))
+    monkeypatch.setattr(daemon, "create_daemon_application", lambda _: application)
+    monkeypatch.setattr(daemon, "verify_bind_port_available", lambda host, port: None)
+
+    run_daemon(settings)
+
+    assert captured["uvicorn_config"] == {"log_config": None}
+
+
+def test_run_daemon_shares_runtime_settings_store_between_logging_and_application(settings, monkeypatch):
+    import logging
+    import knowledge_mcp.daemon as daemon
+
+    real_create = daemon.create_daemon_application
+    holder: dict[str, object] = {}
+    before_lines: list[str] = []
+    after_lines: list[str] = []
+
+    def wrapped_create(s, **kwargs):
+        app = real_create(s, **kwargs)
+        holder["app"] = app
+
+        def fake_run(**run_kw):
+            logging.getLogger("knowledge_mcp.share").warning("hidden before toggle")
+            before_lines.extend(daemon.read_daemon_log_tail(s.runtime_dir, limit=20))
+            app.runtime_settings_store.update(daemon_log_verbose=True)
+            logging.getLogger("knowledge_mcp.share").warning("visible after toggle")
+            after_lines.extend(daemon.read_daemon_log_tail(s.runtime_dir, limit=20))
+
+        monkeypatch.setattr(app.mcp, "run", fake_run)
+        return app
+
+    monkeypatch.setattr(daemon, "create_daemon_application", wrapped_create)
+    monkeypatch.setattr(daemon, "verify_bind_port_available", lambda host, port: None)
+
+    run_daemon(settings)
+
+    assert holder.get("app") is not None
+    assert not any("hidden before toggle" in line for line in before_lines)
+    assert any("logger=knowledge_mcp.share" in line for line in before_lines)
+    assert any("visible after toggle" in line for line in after_lines)
