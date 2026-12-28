@@ -340,13 +340,7 @@ def test_daemon_logging_default_mode_records_safe_metadata_for_warning_and_error
             self.winerror = winerror
 
     def _emit_default_cases():
-        access_logger = logging.getLogger("uvicorn.access")
-        prev_level = access_logger.level
-        access_logger.setLevel(logging.INFO)
-        try:
-            access_logger.info("GET /search?q=secret-query 200")
-        finally:
-            access_logger.setLevel(prev_level)
+        logging.getLogger("uvicorn.access").info("GET /search?q=secret-query 200")
 
         logging.getLogger("uvicorn.error").error(
             OSError(10048, "Only one usage of each socket address (C:/Users/secret)")
@@ -364,8 +358,11 @@ def test_daemon_logging_default_mode_records_safe_metadata_for_warning_and_error
             _WinErrorOnlyOSError("bind blocked C:/Users/secret", 10048)
         )
 
+    root = logging.getLogger()
+    previous_root_level = root.level
     with daemon.daemon_logging(tmp_path):
         _emit_default_cases()
+    assert root.level == previous_root_level
 
     lines = (tmp_path / "daemon.log").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 5
@@ -947,6 +944,7 @@ def test_run_daemon_injects_idle_middleware_and_restores_sigterm_handler(setting
 @pytest.mark.anyio
 async def test_http_app_with_idle_middleware_tracks_api_and_ignores_health(tmp_path, monkeypatch):
     import asyncio
+    import logging
     import socket
     import anyio
     import httpx2
@@ -983,6 +981,10 @@ async def test_http_app_with_idle_middleware_tracks_api_and_ignores_health(tmp_p
     listener.bind(("127.0.0.1", 0))
     listener.listen()
     port = listener.getsockname()[1]
+    saved_loggers = [
+        (lg, lg.level, lg.propagate, lg.handlers[:])
+        for lg in (logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"))
+    ]
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
     task = asyncio.create_task(server.serve(sockets=[listener]))
     try:
@@ -1012,6 +1014,10 @@ async def test_http_app_with_idle_middleware_tracks_api_and_ignores_health(tmp_p
         with anyio.CancelScope(shield=True):
             await task
         listener.close()
+        for lg, level, propagate, handlers in saved_loggers:
+            lg.setLevel(level)
+            lg.propagate = propagate
+            lg.handlers = handlers
 
 
 @pytest.mark.anyio
@@ -1715,3 +1721,44 @@ def test_run_daemon_shares_runtime_settings_store_between_logging_and_applicatio
     assert not any("hidden before toggle" in line for line in before_lines)
     assert any("logger=knowledge_mcp.share" in line for line in before_lines)
     assert any("visible after toggle" in line for line in after_lines)
+
+
+def test_daemon_logging_lowers_warning_root_level_for_uvicorn_info_and_restores(tmp_path):
+    import logging
+    import knowledge_mcp.daemon as daemon
+    from knowledge_mcp.runtime_settings import RuntimeSettings, RuntimeSettingsStore
+
+    root = logging.getLogger()
+    saved_level = root.level
+    try:
+        root.setLevel(logging.WARNING)
+        verbose_dir = tmp_path / "verbose"
+        with daemon.daemon_logging(verbose_dir, verbose=True):
+            assert root.level == logging.INFO
+            logging.getLogger("uvicorn.error").info("Application startup complete.")
+        assert root.level == logging.WARNING
+
+        verbose_log = (verbose_dir / "daemon.log").read_text(encoding="utf-8")
+        assert "INFO uvicorn.error Application startup complete." in verbose_log
+
+        live_dir = tmp_path / "live"
+        store = RuntimeSettingsStore(live_dir, defaults=RuntimeSettings(daemon_log_verbose=False))
+        with daemon.daemon_logging(live_dir, runtime_settings_store=store):
+            assert root.level == logging.INFO
+            logging.getLogger("uvicorn.error").info("Started server process [1234]")
+            store.update(daemon_log_verbose=True)
+            logging.getLogger("uvicorn.error").info("Application startup complete.")
+        assert root.level == logging.WARNING
+
+        live_lines = (live_dir / "daemon.log").read_text(encoding="utf-8").splitlines()
+        assert len(live_lines) == 2
+        assert live_lines[0].endswith(" INFO runtime_message")
+        assert "Started server process" not in live_lines[0]
+        assert "INFO uvicorn.error Application startup complete." in live_lines[1]
+
+        root.setLevel(logging.DEBUG)
+        with daemon.daemon_logging(tmp_path / "debug"):
+            assert root.level == logging.DEBUG
+        assert root.level == logging.DEBUG
+    finally:
+        root.setLevel(saved_level)

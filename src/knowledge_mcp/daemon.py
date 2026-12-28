@@ -279,6 +279,7 @@ def daemon_logging(
     )
     handler.setFormatter(_EventFormatter(is_verbose=is_verbose))
     root = logging.getLogger()
+    previous_root_level = root.level
     loggers = [root] + [logger for logger in logging.root.manager.loggerDict.values()
                         if isinstance(logger, logging.Logger)]
     previous = [(logger, logger.handlers[:], logger.propagate) for logger in loggers]
@@ -286,6 +287,8 @@ def daemon_logging(
     for logger in loggers:
         logger.handlers = []
         logger.propagate = True
+    if previous_root_level > logging.INFO:
+        root.setLevel(logging.INFO)
     root.addHandler(handler)
     if console:
         root.addHandler(logging.StreamHandler(stderr))
@@ -300,6 +303,7 @@ def daemon_logging(
         yield
     finally:
         sys.stdout, sys.stderr = stdout, stderr
+        root.setLevel(previous_root_level)
         for logger, handlers, propagate in previous:
             logger.handlers = handlers
             logger.propagate = propagate

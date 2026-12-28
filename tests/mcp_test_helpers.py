@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 import asyncio
+import logging
 import socket
 
 import anyio
@@ -58,6 +59,10 @@ async def serve_http(
             await original_app(scope, record_receive, send)
 
         app = record_app
+    saved_loggers = [
+        (lg, lg.level, lg.propagate, lg.handlers[:])
+        for lg in (logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"))
+    ]
     server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="on"))
     task = asyncio.create_task(server.serve(sockets=[listener]))
     try:
@@ -72,3 +77,7 @@ async def serve_http(
         with anyio.CancelScope(shield=True):
             await task
         listener.close()
+        for lg, level, propagate, handlers in saved_loggers:
+            lg.setLevel(level)
+            lg.propagate = propagate
+            lg.handlers = handlers
