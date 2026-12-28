@@ -249,6 +249,7 @@ class Settings:
     bind_retry_interval: float = 2.0
     query_log_enabled: bool = False
     error_trace_log_enabled: bool = False
+    daemon_log_verbose: bool = False
     env_file: Path | None = None
 
     def __post_init__(self) -> None:
@@ -314,6 +315,8 @@ class Settings:
             raise ValueError("query_log_enabled must be a bool")
         if type(self.error_trace_log_enabled) is not bool:
             raise ValueError("error_trace_log_enabled must be a bool")
+        if type(self.daemon_log_verbose) is not bool:
+            raise ValueError("daemon_log_verbose must be a bool")
 
         if self.env_file is not None:
             object.__setattr__(self, "env_file", Path(self.env_file))
@@ -494,6 +497,7 @@ class Settings:
         bind_retry_interval = _parse_float_env("KNOWLEDGE_BIND_RETRY_INTERVAL", 2.0)
         query_log_enabled = _parse_bool_env("KNOWLEDGE_QUERY_LOG_ENABLED", False)
         error_trace_log_enabled = _parse_bool_env("KNOWLEDGE_ERROR_TRACE_LOG_ENABLED", False)
+        daemon_log_verbose = _parse_bool_env("KNOWLEDGE_DAEMON_LOG_VERBOSE", False)
 
         return cls(
             vault_root=vault_root,
@@ -526,5 +530,6 @@ class Settings:
             bind_retry_interval=bind_retry_interval,
             query_log_enabled=query_log_enabled,
             error_trace_log_enabled=error_trace_log_enabled,
+            daemon_log_verbose=daemon_log_verbose,
             env_file=loaded_env_file,
         )

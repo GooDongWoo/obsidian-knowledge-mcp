@@ -15,7 +15,7 @@ from .state import index_lock
 
 _SETTINGS_FILENAME = "runtime-settings.json"
 _LOCK_FILENAME = "runtime-settings.lock"
-_KNOWN_KEYS = frozenset({"query_log_enabled", "error_trace_log_enabled"})
+_KNOWN_KEYS = frozenset({"query_log_enabled", "error_trace_log_enabled", "daemon_log_verbose"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,12 +24,14 @@ class RuntimeSettings:
 
     query_log_enabled: bool = False
     error_trace_log_enabled: bool = False
+    daemon_log_verbose: bool = False
 
     def to_dict(self) -> dict[str, bool]:
         """Return a JSON-serializable dict representation."""
         return {
             "query_log_enabled": self.query_log_enabled,
             "error_trace_log_enabled": self.error_trace_log_enabled,
+            "daemon_log_verbose": self.daemon_log_verbose,
         }
 
 

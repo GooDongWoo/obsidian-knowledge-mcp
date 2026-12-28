@@ -481,6 +481,32 @@ def test_validation_rejects_invalid_network_retry_and_bool_flags(tmp_path, monke
         Settings.from_env("codex")
 
 
+def test_settings_daemon_log_verbose_env_parsing_and_validation(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    project = tmp_path / "project"
+    vault.mkdir()
+    project.mkdir()
+    monkeypatch.setenv("KNOWLEDGE_VAULT_ROOT", str(vault))
+    monkeypatch.setenv("KNOWLEDGE_PROJECT_ROOT", str(project))
+    monkeypatch.delenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", raising=False)
+
+    default_settings = Settings.from_env("codex")
+    assert default_settings.daemon_log_verbose is False
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", "true")
+    assert Settings.from_env("codex").daemon_log_verbose is True
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", "0")
+    assert Settings.from_env("codex").daemon_log_verbose is False
+
+    monkeypatch.setenv("KNOWLEDGE_DAEMON_LOG_VERBOSE", "maybe")
+    with pytest.raises(ValueError, match="KNOWLEDGE_DAEMON_LOG_VERBOSE"):
+        Settings.from_env("codex")
+
+    with pytest.raises(ValueError, match="daemon_log_verbose must be a bool"):
+        replace(default_settings, daemon_log_verbose="true")  # type: ignore[arg-type]
+
+
 @pytest.mark.env_loading
 def test_explicit_env_file_overrides_existing_env_and_fails_when_missing(tmp_path, monkeypatch):
     import os

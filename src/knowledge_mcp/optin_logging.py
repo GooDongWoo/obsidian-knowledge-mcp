@@ -17,17 +17,21 @@ from .runtime_settings import RuntimeSettingsStore
 
 
 _AUTH_HEADER_RE = re.compile(r"(Authorization:\s*)[^\r\n]+", re.IGNORECASE)
+_COOKIE_HEADER_RE = re.compile(r"((?:Set-)?Cookie:\s*)[^\r\n]+", re.IGNORECASE)
+_SESSION_COOKIE_RE = re.compile(r"(\bkmcp_session=)[^\s;\"']+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"\b(Bearer\s+)[^\s\"']+")
-_KMCP_TOKEN_RE = re.compile(r"kmcp_[A-Za-z0-9_-]+")
+_KMCP_TOKEN_RE = re.compile(r"kmcp_(?!session=)[A-Za-z0-9_-]+")
 _PASSWORD_DOUBLE_RE = re.compile(r'("password"\s*:\s*)"[^"]*"', re.IGNORECASE)
 _PASSWORD_SINGLE_RE = re.compile(r"('password'\s*:\s*)'[^']*'", re.IGNORECASE)
 
 
 def redact_secrets(text: str) -> str:
-    """Redact bearer tokens, ``kmcp_`` keys, Authorization headers, and JSON passwords."""
+    """Redact bearer tokens, ``kmcp_`` keys, Authorization/Cookie headers, session cookies, and JSON passwords."""
     if not text:
         return text
     redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", text)
+    redacted = _COOKIE_HEADER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _KMCP_TOKEN_RE.sub("[REDACTED]", redacted)
     redacted = _PASSWORD_DOUBLE_RE.sub(r'\1"[REDACTED]"', redacted)

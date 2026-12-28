@@ -54,9 +54,11 @@ def test_runtime_settings_dataclass_defaults_frozen_slots_and_to_dict() -> None:
     settings = RuntimeSettings()
     assert settings.query_log_enabled is False
     assert settings.error_trace_log_enabled is False
+    assert settings.daemon_log_verbose is False
     assert settings.to_dict() == {
         "query_log_enabled": False,
         "error_trace_log_enabled": False,
+        "daemon_log_verbose": False,
     }
     assert not hasattr(settings, "__dict__")
     with pytest.raises(AttributeError):
@@ -145,6 +147,23 @@ def test_runtime_settings_store_thread_safety(tmp_path: Path) -> None:
     assert reloaded.get() == store.get()
 
 
+def test_runtime_settings_store_persists_daemon_log_verbose(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / ".knowledge"
+    store = RuntimeSettingsStore(
+        runtime_dir,
+        defaults=RuntimeSettings(daemon_log_verbose=True),
+    )
+    assert store.get().daemon_log_verbose is True
+
+    updated = store.update(daemon_log_verbose=False)
+    assert updated.daemon_log_verbose is False
+    reloaded = RuntimeSettingsStore(
+        runtime_dir,
+        defaults=RuntimeSettings(daemon_log_verbose=True),
+    )
+    assert reloaded.get().daemon_log_verbose is False
+
+
 def test_redact_secrets_patterns() -> None:
     sample = (
         "header Authorization: Bearer kmcp_SuperSecret_123-abc\n"
@@ -166,6 +185,24 @@ def test_redact_secrets_patterns() -> None:
     assert "[REDACTED]" in redacted
     assert '"user": "alice"' in redacted
     assert "normal text stays unchanged" in redacted
+
+
+def test_redact_secrets_scrubs_cookie_and_session_headers() -> None:
+    sample = (
+        "Cookie: kmcp_session=v1.payload.sig123; theme=dark\n"
+        "Set-Cookie: kmcp_session=v1.newpayload.sig456; HttpOnly; Path=/\n"
+        "inline kmcp_session=v1.inline.sig789 end\n"
+        "safe line stays visible"
+    )
+    redacted = redact_secrets(sample)
+    assert "sig123" not in redacted
+    assert "sig456" not in redacted
+    assert "sig789" not in redacted
+    assert "v1.payload" not in redacted
+    assert "v1.newpayload" not in redacted
+    assert "v1.inline" not in redacted
+    assert "[REDACTED]" in redacted
+    assert "safe line stays visible" in redacted
 
 
 def test_query_logger_off_creates_no_file_and_tail_is_empty(tmp_path: Path) -> None:
