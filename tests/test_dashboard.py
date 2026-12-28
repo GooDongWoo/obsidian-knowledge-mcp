@@ -95,6 +95,8 @@ async def test_dashboard_unauthenticated_shell_and_admin_endpoints_401(tmp_path,
             assert "/api/admin/tokens" in html
             assert "/api/admin/logs" in html
             assert "/api/sync" in html
+            assert "toggle-daemon-verbose" in html
+            assert "tab-daemon" in html
 
             # No secret, status, token, or external CDN leaks in the static HTML shell
             for forbidden in (
@@ -120,6 +122,7 @@ async def test_dashboard_unauthenticated_shell_and_admin_endpoints_401(tmp_path,
                 ("PATCH", "/api/admin/settings", {"query_log_enabled": True}),
                 ("GET", "/api/admin/logs", None),
                 ("GET", "/api/admin/logs?kind=error&tail=10", None),
+                ("GET", "/api/admin/logs?kind=daemon&tail=10", None),
             ):
                 kwargs = {"json": body} if body is not None else {}
                 resp = await http.request(method, f"{base}{path}", **kwargs)
@@ -225,6 +228,7 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             assert overview["runtime_settings"] == {
                 "query_log_enabled": False,
                 "error_trace_log_enabled": False,
+                "daemon_log_verbose": False,
             }
             assert overview["auth"]["has_password"] is True
             assert overview["auth"]["active_token_count"] == 2
@@ -236,16 +240,22 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             assert initial_settings.json() == {
                 "query_log_enabled": False,
                 "error_trace_log_enabled": False,
+                "daemon_log_verbose": False,
             }
 
             patched = await browser_http.patch(
                 f"{base}/api/admin/settings",
-                json={"query_log_enabled": True, "error_trace_log_enabled": True},
+                json={
+                    "query_log_enabled": True,
+                    "error_trace_log_enabled": True,
+                    "daemon_log_verbose": True,
+                },
             )
             assert patched.status_code == 200
             assert patched.json() == {
                 "query_log_enabled": True,
                 "error_trace_log_enabled": True,
+                "daemon_log_verbose": True,
             }
 
             persisted_path = settings.runtime_dir / "runtime-settings.json"
@@ -254,6 +264,7 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             assert persisted == {
                 "query_log_enabled": True,
                 "error_trace_log_enabled": True,
+                "daemon_log_verbose": True,
             }
 
             # Generate a query log entry and an error trace log entry
@@ -291,6 +302,22 @@ async def test_multi_client_token_login_session_admin_workflow_and_selective_rev
             joined_err = "\n".join(elogs_body["entries"])
             assert "RuntimeError: boom with leaked [REDACTED]" in joined_err
             assert "kmcp_secretToken999" not in joined_err
+
+            # Read daemon log via /api/admin/logs?kind=daemon
+            daemon_log_path = settings.runtime_dir / "daemon.log"
+            daemon_log_path.write_text(
+                "2026-12-28 12:00:00 INFO daemon started\n"
+                "2026-12-28 12:00:01 DEBUG verbose detail\n",
+                encoding="utf-8",
+            )
+            dlogs = await browser_http.get(f"{base}/api/admin/logs?kind=daemon&tail=10")
+            assert dlogs.status_code == 200
+            dlogs_body = dlogs.json()
+            assert dlogs_body["kind"] == "daemon"
+            assert dlogs_body["entries"] == [
+                "2026-12-28 12:00:00 INFO daemon started",
+                "2026-12-28 12:00:01 DEBUG verbose detail",
+            ]
 
             # List tokens and verify no token_hash or plaintext token is exposed
             tokens_resp = await browser_http.get(f"{base}/api/admin/tokens")
@@ -494,6 +521,7 @@ async def test_dashboard_and_admin_validation_errors(tmp_path, monkeypatch):
                 {"query_log_enabled": "true"},
                 {"query_log_enabled": 1},
                 {"error_trace_log_enabled": None},
+                {"daemon_log_verbose": "true"},
             ):
                 resp = await http.patch(f"{base}/api/admin/settings", json=bad_settings)
                 assert resp.status_code == 400, f"Expected 400 for settings payload {bad_settings!r}, got {resp.status_code}"

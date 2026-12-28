@@ -9,13 +9,14 @@ from typing import Any
 from starlette.responses import HTMLResponse, JSONResponse
 
 from .auth import SESSION_COOKIE_NAME
+from .daemon import read_daemon_log_tail
 from .http_api import _error, _parse_json_object
 from .state import run_blocking
 
 
 _LOGIN_ALLOWED_KEYS = frozenset({"password", "mode", "label"})
-_SETTINGS_ALLOWED_KEYS = frozenset({"query_log_enabled", "error_trace_log_enabled"})
-_LOG_KINDS = frozenset({"query", "error"})
+_SETTINGS_ALLOWED_KEYS = frozenset({"query_log_enabled", "error_trace_log_enabled", "daemon_log_verbose"})
+_LOG_KINDS = frozenset({"query", "error", "daemon"})
 _SESSION_MAX_AGE_SECONDS = 604800
 _MIN_LOG_TAIL = 1
 _MAX_LOG_TAIL = 500
@@ -302,6 +303,10 @@ _DASHBOARD_HTML = """<!doctype html>
           <input id="toggle-error-log" type="checkbox">
           <span>Error Trace Log (error-trace.log)</span>
         </label>
+        <label class="toggle-item">
+          <input id="toggle-daemon-verbose" type="checkbox">
+          <span>Daemon Verbose Log (daemon.log)</span>
+        </label>
       </div>
     </section>
 
@@ -329,6 +334,7 @@ _DASHBOARD_HTML = """<!doctype html>
       <div class="tabs">
         <button id="tab-query" class="tab selected" type="button">Query Log</button>
         <button id="tab-error" class="tab" type="button">Error Trace Log</button>
+        <button id="tab-daemon" class="tab" type="button">Daemon Log</button>
         <button id="refresh-logs-btn" type="button">Reload Logs</button>
       </div>
       <pre id="logs-viewer" class="log-box"></pre>
@@ -350,9 +356,11 @@ _DASHBOARD_HTML = """<!doctype html>
   const statusCards = document.getElementById("status-cards");
   const toggleQueryLog = document.getElementById("toggle-query-log");
   const toggleErrorLog = document.getElementById("toggle-error-log");
+  const toggleDaemonVerbose = document.getElementById("toggle-daemon-verbose");
   const tokensBody = document.getElementById("tokens-body");
   const tabQuery = document.getElementById("tab-query");
   const tabError = document.getElementById("tab-error");
+  const tabDaemon = document.getElementById("tab-daemon");
   const refreshLogsBtn = document.getElementById("refresh-logs-btn");
   const logsViewer = document.getElementById("logs-viewer");
   const refreshBtn = document.getElementById("refresh-btn");
@@ -440,6 +448,7 @@ _DASHBOARD_HTML = """<!doctype html>
     const rs = (overview && overview.runtime_settings) || {};
     toggleQueryLog.checked = Boolean(rs.query_log_enabled);
     toggleErrorLog.checked = Boolean(rs.error_trace_log_enabled);
+    toggleDaemonVerbose.checked = Boolean(rs.daemon_log_verbose);
   }
 
   function renderTokens(tokens) {
@@ -538,6 +547,7 @@ _DASHBOARD_HTML = """<!doctype html>
     activeLogKind = kind || activeLogKind;
     tabQuery.className = activeLogKind === "query" ? "tab selected" : "tab";
     tabError.className = activeLogKind === "error" ? "tab selected" : "tab";
+    tabDaemon.className = activeLogKind === "daemon" ? "tab selected" : "tab";
     const res = await apiRequest("/api/admin/logs?kind=" + encodeURIComponent(activeLogKind) + "&tail=100");
     if (res.status === 401) {
       showLogin();
@@ -577,6 +587,7 @@ _DASHBOARD_HTML = """<!doctype html>
     }
     toggleQueryLog.checked = Boolean(res.data.query_log_enabled);
     toggleErrorLog.checked = Boolean(res.data.error_trace_log_enabled);
+    toggleDaemonVerbose.checked = Boolean(res.data.daemon_log_verbose);
     showBanner("Runtime logging settings updated.", false);
   }
 
@@ -630,12 +641,20 @@ _DASHBOARD_HTML = """<!doctype html>
     updateSetting({ error_trace_log_enabled: toggleErrorLog.checked });
   });
 
+  toggleDaemonVerbose.addEventListener("change", function () {
+    updateSetting({ daemon_log_verbose: toggleDaemonVerbose.checked });
+  });
+
   tabQuery.addEventListener("click", function () {
     loadLogs("query");
   });
 
   tabError.addEventListener("click", function () {
     loadLogs("error");
+  });
+
+  tabDaemon.addEventListener("click", function () {
+    loadLogs("daemon");
   });
 
   refreshLogsBtn.addEventListener("click", function () {
@@ -854,7 +873,7 @@ def register_dashboard_and_auth_routes(application: Any, runtime: Any) -> None:
     async def api_admin_logs(request):
         kind = request.query_params.get("kind", "query")
         if kind not in _LOG_KINDS:
-            return _error("invalid_request", "Query parameter 'kind' must be 'query' or 'error'.", 400)
+            return _error("invalid_request", "Query parameter 'kind' must be 'query', 'error', or 'daemon'.", 400)
 
         raw_tail = request.query_params.get("tail", str(_DEFAULT_LOG_TAIL))
         if not (raw_tail.isascii() and raw_tail.isdigit()):
@@ -865,6 +884,8 @@ def register_dashboard_and_auth_routes(application: Any, runtime: Any) -> None:
 
         if kind == "query":
             entries = await run_blocking(application.query_logger.tail, tail)
+        elif kind == "daemon":
+            entries = await run_blocking(read_daemon_log_tail, application.settings.runtime_dir, tail)
         else:
             entries = await run_blocking(application.error_logger.tail, tail)
         return JSONResponse({"kind": kind, "entries": entries})
